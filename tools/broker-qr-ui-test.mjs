@@ -7,10 +7,13 @@
  * 日志绝不打印完整 secret / 完整 V2 URI / 明文 token。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { startIsolatedServer, launchChromePage, findChromeBinary, ROOT } from './test-helpers.mjs';
+import { createSharedController } from '../src/shared-controller.mjs';
+import { isPrivateLanIPv4 } from '../src/connection-manager.mjs';
 
 const TOTAL_MS = 120_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -71,6 +74,7 @@ const BASE = srv.base;
 
 let chromeHandle = null;
 const extraChromeHandles = [];
+const extraServerStoppers = [];
 let exiting = false;
 function cleanup(code) {
   if (exiting) return;
@@ -78,7 +82,9 @@ function cleanup(code) {
   const jobs = [];
   if (chromeHandle) jobs.push(chromeHandle.close().catch(() => {}));
   for (const h of extraChromeHandles) jobs.push(h.close().catch(() => {}));
-  Promise.all(jobs).then(() => srv.stop()).catch(() => {}).finally(() => process.exit(code));
+  Promise.all(jobs)
+    .then(() => Promise.all(extraServerStoppers.map((fn) => Promise.resolve().then(fn).catch(() => {}))))
+    .then(() => srv.stop()).catch(() => {}).finally(() => process.exit(code));
 }
 setTimeout(() => { console.error('测试总超时'); cleanup(1); }, TOTAL_MS).unref();
 
@@ -564,7 +570,220 @@ async function main() {
     return true;
   })()`);
 
-  check('浏览器控制台零报错与未捕获异常', consoleErrors.length === 0 && guideChrome.consoleErrors.length === 0,
+  // ================= SHARE-6 / SHARE-7：真实非回环绑定与分离平面下的分享与 D-03 登录闭环 =================
+  const lanIpsAll = [];
+  for (const list of Object.values(os.networkInterfaces() || {})) {
+    for (const ni of list || []) {
+      const fam = typeof ni.family === 'string' ? ni.family : (ni.family === 4 ? 'IPv4' : '');
+      if (fam === 'IPv4' && !ni.internal && isPrivateLanIPv4(ni.address)) lanIpsAll.push(ni.address);
+    }
+  }
+  lanIpsAll.sort((a, b) => (a.startsWith('192.168.') ? 0 : 1) - (b.startsWith('192.168.') ? 0 : 1));
+  const lanIp = lanIpsAll[0] || '';
+  check('SHARE-6/7 前置：本机具备非回环 RFC1918 网卡 IPv4 可做真实非回环 socket 与浏览器测试', Boolean(lanIp), 'lanIp=' + (lanIp || 'none'));
+
+  const topoChrome = await launchChromePage(srv.base + '/connect.html', { width: 1280, height: 900 });
+  extraChromeHandles.push(topoChrome);
+  const evalTopo = async (expression) => {
+    const r = await topoChrome.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true });
+    if (r.exceptionDetails) throw new Error('拓扑页脚本异常：' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    return r.result.value;
+  };
+  const makeTopoController = async (opts) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-share-topo-'));
+    const app = createSharedController({ dataDir: dir, wantAdb: false, port: 0, ...opts });
+    const bound = await app.start();
+    extraServerStoppers.push(async () => {
+      try { await app.stop(); } catch { /* ignore */ }
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
+    });
+    return { app, bound, apiToken: app.configStore.data.apiToken };
+  };
+
+  if (lanIp) {
+    // SHARE-6：管理面只绑 127.0.0.1 + DEVICE_HOST=lanIp（推荐安全拓扑）
+    const d07 = await makeTopoController({ host: '127.0.0.1', deviceHost: lanIp, devicePort: 0, brokerHttpEnabled: true, pairCodeEnv: '975310' });
+    const devUrl = `http://${lanIp}:${d07.bound.devicePort}`;
+    await topoChrome.send('Page.navigate', { url: `http://127.0.0.1:${d07.bound.port}/` });
+    let devSelReady = false;
+    for (let i = 0; i < 60; i++) {
+      await sleep(150);
+      devSelReady = await evalTopo(`(() => { const s = document.querySelector('#shareServerSelect'); return !!s && s.value === ${JSON.stringify(devUrl)}; })()`);
+      if (devSelReady) break;
+    }
+    const d07Ui = await evalTopo(`(async () => {
+      window.__copiedD07 = [];
+      navigator.clipboard.writeText = (t) => { window.__copiedD07.push(String(t)); return Promise.resolve(); };
+      window.__openedD07 = '';
+      window.open = (u) => { window.__openedD07 = String(u); return null; };
+      const sel = document.querySelector('#shareServerSelect');
+      const opts = Array.from(sel.options).map((o) => o.value);
+      document.querySelector('#btnShareCopyLink').click();
+      document.querySelector('#btnSharePreview').click();
+      await new Promise((r) => setTimeout(r, 150));
+      return {
+        val: sel.value, opts,
+        copied: window.__copiedD07[0] || '',
+        opened: window.__openedD07 || '',
+        help: (document.querySelector('#shareHelpMsg') || {}).textContent || '',
+      };
+    })()`);
+    const devGuideResp = await fetch(devUrl + '/connect.html');
+    check('SHARE-6 分离平面分享适配：不伪造未监听的 <私网IP>:管理端口，默认选中真实设备面端口；复制可粘贴配对文字而非设备口 403 的引导页链接，预览走回环管理页',
+      devSelReady
+      && !d07Ui.opts.includes(`http://${lanIp}:${d07.bound.port}`)
+      && d07Ui.val === devUrl
+      && d07Ui.copied.includes('server=') && !d07Ui.copied.includes(devUrl + '/connect.html')
+      && d07Ui.opened.startsWith(`http://127.0.0.1:${d07.bound.port}/connect.html#`) && d07Ui.opened.includes('server=')
+      && !d07Ui.help.includes('需先设 HOST=') && d07Ui.help.includes('设备面')
+      && devGuideResp.status === 403 && topoChrome.consoleErrors.length === 0,
+      `val=${d07Ui.val} opts=${d07Ui.opts.length} guideStatus=${devGuideResp.status}`);
+
+    // SHARE-7：管理面直接绑非回环单 IP（HOST=lanIp）
+    const mgmtLan = await makeTopoController({ host: lanIp, port: 0, brokerHttpEnabled: true, pairCodeEnv: '654321' });
+    const mgmtLanBase = `http://${lanIp}:${mgmtLan.bound.port}`;
+    await topoChrome.send('Page.navigate', { url: mgmtLanBase + '/' });
+    let gateShown = false;
+    for (let i = 0; i < 50; i++) {
+      await sleep(150);
+      gateShown = await evalTopo(`Boolean(document.getElementById('pfAdminAuthGate'))`);
+      if (gateShown) break;
+    }
+    const rawNoTokenTicket = await fetch(mgmtLanBase + '/api/ws-ticket', { method: 'POST' });
+    const gateInit = await evalTopo(`({
+      wsOpen: Boolean(window.PF && window.PF.isSocketOpen && window.PF.isSocketOpen()),
+      pairCode: (document.querySelector('#pairCode') || {}).textContent || '',
+    })`);
+    check('SHARE-7a D-03 不放宽：非回环访问无 apiToken 时 /api/ws-ticket 仍 403、网页 WS 不连通，弹出管理员令牌登录卡片而非无限空转重连',
+      gateShown && rawNoTokenTicket.status === 403 && !gateInit.wsOpen && !/^\d{6}$/.test(gateInit.pairCode) && topoChrome.consoleErrors.length === 0);
+
+    await evalTopo(`(() => {
+      document.getElementById('pfAdminAuthTokenInput').value = 'pf_wrong_token_for_negative_test';
+      document.getElementById('pfAdminAuthSubmit').click();
+      return true;
+    })()`);
+    await sleep(700);
+    const afterWrong = await evalTopo(`({
+      gateStillThere: Boolean(document.getElementById('pfAdminAuthGate')),
+      errText: (document.getElementById('pfAdminAuthErr') || {}).textContent || '',
+      wsOpen: window.PF.isSocketOpen(),
+    })`);
+    await evalTopo(`(() => {
+      document.getElementById('pfAdminAuthTokenInput').value = ${JSON.stringify(mgmtLan.apiToken)};
+      document.getElementById('pfAdminAuthSubmit').click();
+      return true;
+    })()`);
+    let authedOk = false;
+    for (let i = 0; i < 60; i++) {
+      await sleep(150);
+      authedOk = await evalTopo(`Boolean(window.PF.isSocketOpen() && !document.getElementById('pfAdminAuthGate') && /^\\d{6}$/.test((document.querySelector('#pairCode') || {}).textContent || ''))`);
+      if (authedOk) break;
+    }
+    const mgmtLanShare = await evalTopo(`(async () => {
+      // 非回环 http://<lanIp> 不是 Secure Context，navigator.clipboard 为 undefined；
+      // 不伪造 clipboard API，直接挂钩 execCommand 验证产品 copyText() 真实走的降级复制路径。
+      window.__copiedLan = [];
+      document.execCommand = function(cmd) {
+        if (cmd === 'copy') {
+          const tas = document.querySelectorAll('body > textarea');
+          const ta = tas[tas.length - 1];
+          if (ta) { window.__copiedLan.push(String(ta.value || '')); return true; }
+        }
+        return false;
+      };
+      const sel = document.querySelector('#shareServerSelect');
+      document.querySelector('#btnShareCopyLink').click();
+      await new Promise((r) => setTimeout(r, 200));
+      return {
+        isSecureContext: window.isSecureContext,
+        val: sel.value,
+        opts: Array.from(sel.options).map((o) => o.value),
+        copied: window.__copiedLan[0] || '',
+        pairCode: (document.querySelector('#pairCode') || {}).textContent || '',
+      };
+    })()`);
+    const optsOnlyBound = mgmtLanShare.opts.every((u) => {
+      try { const h = new URL(u).hostname; return h === lanIp || h === '127.0.0.1' || h === 'localhost'; } catch { return false; }
+    });
+    check('SHARE-7b 管理面绑单私网 IP：错 token 被拒且报错、对 apiToken 换 ticket 成功连 WS 并移除登录框；分享候选只含真实绑定 IP（不含其它网卡同端口死地址）且复制 V1 引导链接成功',
+      afterWrong.gateStillThere && afterWrong.errText.length > 0 && !afterWrong.wsOpen
+      && authedOk && mgmtLanShare.isSecureContext === false && mgmtLanShare.val === mgmtLanBase && optsOnlyBound
+      && mgmtLanShare.copied.startsWith(mgmtLanBase + '/connect.html#v=1&server=') && !mgmtLanShare.copied.includes(mgmtLan.apiToken)
+      && topoChrome.consoleErrors.length === 0,
+      `authed=${authedOk} val=${mgmtLanShare.val} opts=${mgmtLanShare.opts.length}`);
+
+    await topoChrome.send('Page.navigate', { url: mgmtLanShare.copied });
+    await sleep(900);
+    const v1GuideUi = await evalTopo(`(() => {
+      const btn = document.querySelector('#btnOpenApp');
+      const href = btn.getAttribute('href') || '';
+      const u = href.startsWith('phonefloat://') ? new URL(href) : null;
+      return {
+        disabled: btn.classList.contains('disabled') || !href.startsWith('phonefloat://'),
+        server: u ? u.searchParams.get('server') : '',
+        code: u ? u.searchParams.get('code') : '',
+        cls: (document.querySelector('#connectAlert') || {}).className || '',
+      };
+    })()`);
+    check('SHARE-7c 非回环分享链接真实加载：通过 http://私网IP:端口/connect.html#... 打开引导页，按钮可用、server 指向私网服务且 6 位码一致、提示私网明文警告',
+      !v1GuideUi.disabled && v1GuideUi.server === mgmtLanBase && v1GuideUi.code === mgmtLanShare.pairCode
+      && v1GuideUi.cls.includes('warn') && topoChrome.consoleErrors.length === 0);
+
+    // 回到同 origin 管理页（sessionStorage 标签会话内保留已验证 token，免重输）→ V2 模式在非回环 B1 上建会话
+    await topoChrome.send('Page.navigate', { url: mgmtLanBase + '/' });
+    let backAuthed = false;
+    for (let i = 0; i < 50; i++) {
+      await sleep(150);
+      backAuthed = await evalTopo(`Boolean(window.PF && window.PF.isSocketOpen() && !document.getElementById('pfAdminAuthGate'))`);
+      if (backAuthed) break;
+    }
+    await evalTopo(`(() => {
+      const sel = document.querySelector('#pairQrModeSelect');
+      sel.value = 'broker';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    let v2Ready = false;
+    for (let i = 0; i < 40; i++) {
+      await sleep(150);
+      v2Ready = await evalTopo(`String((document.querySelector('#pairBrokerStatus') || {}).textContent || '').includes('等待手机扫码')`);
+      if (v2Ready) break;
+    }
+    const v2Copy = await evalTopo(`(async () => {
+      window.__copiedV2L = [];
+      document.execCommand = function(cmd) {
+        if (cmd === 'copy') {
+          const tas = document.querySelectorAll('body > textarea');
+          const ta = tas[tas.length - 1];
+          if (ta) { window.__copiedV2L.push(String(ta.value || '')); return true; }
+        }
+        return false;
+      };
+      document.querySelector('#btnShareCopyLink').click();
+      await new Promise((r) => setTimeout(r, 200));
+      return window.__copiedV2L[0] || '';
+    })()`);
+    await topoChrome.send('Page.navigate', { url: v2Copy || (mgmtLanBase + '/connect.html') });
+    await sleep(900);
+    const v2GuideUi = await evalTopo(`(() => {
+      const btn = document.querySelector('#btnOpenApp');
+      const href = btn.getAttribute('href') || '';
+      const u = href.startsWith('phonefloat://') ? new URL(href) : null;
+      return {
+        disabled: btn.classList.contains('disabled') || !href.startsWith('phonefloat://'),
+        v: u ? u.searchParams.get('v') : '',
+        server: u ? u.searchParams.get('server') : '',
+        pidOk: u ? /^pp_[0-9a-f]{32}$/.test(u.searchParams.get('pairingId') || '') : false,
+        secOk: u ? /^[A-Za-z0-9_-]{32}$/.test(u.searchParams.get('secret') || '') : false,
+      };
+    })()`);
+    check('SHARE-7d 非回环管理页 V2 分享端到端：sessionStorage 标签会话内免重输 token 回连，私网 HTTP 上 B1 建会话成功，V2 引导页渲染合规 v=2 深链',
+      backAuthed && v2Ready && v2Copy.startsWith(mgmtLanBase + '/connect.html#v=2&server=')
+      && !v2GuideUi.disabled && v2GuideUi.v === '2' && v2GuideUi.server === mgmtLanBase && v2GuideUi.pidOk && v2GuideUi.secOk
+      && topoChrome.consoleErrors.length === 0);
+  }
+
+  check('浏览器控制台零报错与未捕获异常', consoleErrors.length === 0 && guideChrome.consoleErrors.length === 0 && topoChrome.consoleErrors.length === 0,
     consoleErrors.concat(guideChrome.consoleErrors).slice(0, 2).join(' | '));
 
   console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);

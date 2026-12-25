@@ -237,6 +237,76 @@
   }
 
   let connectSeq = 0;
+  // 仅非回环绑定（如 HOST=192.168.x.x）时浏览器拿不到免 token ticket，由管理员显式输入 apiToken 换取一次性 ticket；
+  // token 只保存在当前标签页 sessionStorage 与内存，绝不写入 DOM innerHTML/属性或 localStorage。
+  let bootstrapApiToken = '';
+  try { bootstrapApiToken = sessionStorage.getItem('pf_admin_bootstrap_token') || ''; } catch { bootstrapApiToken = ''; }
+
+  function hideAdminAuthGate() {
+    const el = document.getElementById('pfAdminAuthGate');
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+
+  function showAdminAuthGate(errMsg) {
+    let gate = document.getElementById('pfAdminAuthGate');
+    if (gate) {
+      const errEl = document.getElementById('pfAdminAuthErr');
+      if (errEl) errEl.textContent = errMsg || '';
+      return;
+    }
+    gate = document.createElement('div');
+    gate.id = 'pfAdminAuthGate';
+    gate.setAttribute('role', 'dialog');
+    gate.setAttribute('aria-modal', 'true');
+    gate.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,0.62);display:flex;align-items:center;justify-content:center;padding:18px';
+    const card = document.createElement('div');
+    card.style.cssText = 'max-width:520px;width:100%;background:#ffffff;color:#0f172a;border-radius:14px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.28);font-family:system-ui,-apple-system,sans-serif;line-height:1.55';
+    const h = document.createElement('h3');
+    h.style.cssText = 'margin:0 0 10px;font-size:18px;color:#0f172a';
+    h.textContent = '需要管理令牌（apiToken）连接工作台';
+    const p1 = document.createElement('p');
+    p1.style.cssText = 'margin:6px 0;font-size:13px;color:#334155';
+    p1.textContent = '你正在通过非回环地址（如电脑局域网 IP）访问管理页。为保护手机控制权，服务端 D-03 规则只允许持正确 apiToken 的浏览器换取连接凭据（本机 127.0.0.1 访问无需这一步）。';
+    const p2 = document.createElement('p');
+    p2.style.cssText = 'margin:6px 0;font-size:13px;color:#334155';
+    p2.textContent = '获取方法：在运行服务的这台电脑上打开项目目录下 data/config.json，找到 "apiToken"（pf_ 开头）粘贴到下方。';
+    const p3 = document.createElement('p');
+    p3.style.cssText = 'margin:8px 0;padding:8px 10px;border-radius:8px;background:#f0fdfa;color:#115e59;font-size:12px';
+    p3.textContent = '同 Wi-Fi 手机连接更推荐的安全方式：保持默认 HOST=127.0.0.1 不变，另设 DEVICE_HOST=<电脑局域网IP>（可加固定 DEVICE_PORT）重启服务。这样管理页仍只限本机免登录，手机走独立设备面端口配对，局域网内其他人打不开管理控制台。';
+    const input = document.createElement('input');
+    input.id = 'pfAdminAuthTokenInput';
+    input.type = 'password';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.placeholder = '粘贴 apiToken（pf_…）';
+    input.style.cssText = 'width:100%;box-sizing:border-box;margin-top:8px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px';
+    const errEl = document.createElement('div');
+    errEl.id = 'pfAdminAuthErr';
+    errEl.style.cssText = 'min-height:20px;margin-top:6px;font-size:12px;color:#b91c1c';
+    errEl.textContent = errMsg || '';
+    const btn = document.createElement('button');
+    btn.id = 'pfAdminAuthSubmit';
+    btn.type = 'button';
+    btn.textContent = '验证并连接工作台';
+    btn.style.cssText = 'width:100%;margin-top:6px;padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;font-weight:600;cursor:pointer';
+    const submit = () => {
+      const tok = String(input.value || '').trim();
+      if (!tok) { errEl.textContent = '请粘贴 data/config.json 里的 apiToken'; return; }
+      input.value = '';
+      errEl.textContent = '';
+      bootstrapApiToken = tok;
+      try { sessionStorage.setItem('pf_admin_bootstrap_token', tok); } catch { /* ignore */ }
+      setConn('connecting', '正在验证管理令牌…');
+      connect();
+    };
+    btn.addEventListener('click', submit);
+    input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+    card.appendChild(h); card.appendChild(p1); card.appendChild(p2); card.appendChild(p3);
+    card.appendChild(input); card.appendChild(errEl); card.appendChild(btn);
+    gate.appendChild(card);
+    document.body.appendChild(gate);
+  }
+
   function connect() {
     const seq = ++connectSeq;
     clearTimeout(wsRetry);
@@ -250,8 +320,14 @@
     setConn('connecting', '正在连接本地服务…');
 
     // D-03：/ws 需鉴权。同源页面先申请一次性短时 ticket，再携带 ticket 建立 WS。
-    fetch('/api/ws-ticket', { method: 'POST', cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('ticket http ' + r.status))))
+    const ticketHeaders = bootstrapApiToken ? { 'x-api-token': bootstrapApiToken } : {};
+    fetch('/api/ws-ticket', { method: 'POST', cache: 'no-store', headers: ticketHeaders })
+      .then((r) => {
+        if (r.ok) return r.json();
+        const e = new Error('ticket http ' + r.status);
+        if (r.status === 401 || r.status === 403) e.authRequired = true;
+        throw e;
+      })
       .then((d) => {
         if (seq !== connectSeq || !d || !d.ticket) return;
         let ws;
@@ -267,6 +343,7 @@
         ws.onopen = () => {
           if (seq !== connectSeq) { try { ws.close(); } catch { /* ignore */ } return; }
           socket = ws;
+          hideAdminAuthGate();
           setConn('online', '已连接本地服务');
           ws.send(JSON.stringify({ type: 'hello' }));
         };
@@ -287,8 +364,19 @@
 
         ws.onerror = () => { /* 随后触发 onclose */ };
       })
-      .catch(() => {
+      .catch((err) => {
         if (seq !== connectSeq) return;
+        if (err && err.authRequired) {
+          // 非回环来源未通过 D-03：停止每 2.5s 空转重试，改为等待管理员输入 apiToken（不放宽任何服务端校验）
+          const hadToken = Boolean(bootstrapApiToken);
+          if (hadToken) {
+            bootstrapApiToken = '';
+            try { sessionStorage.removeItem('pf_admin_bootstrap_token'); } catch { /* ignore */ }
+          }
+          setConn('offline', '需要管理令牌（apiToken）验证');
+          showAdminAuthGate(hadToken ? '刚才的令牌无效或已轮换，请重新粘贴正确的 apiToken。' : '');
+          return;
+        }
         setConn('offline', '后端未连接 · 本地演示中');
         clearTimeout(wsRetry);
         wsRetry = setTimeout(connect, 2500);

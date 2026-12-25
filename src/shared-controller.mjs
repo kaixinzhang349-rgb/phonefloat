@@ -650,6 +650,9 @@ export function createSharedController(options = {}) {
   }
 
   let mgmtBindHost = '127.0.0.1';
+  let mgmtBoundPort = null;
+  let deviceBindHost = options.deviceHost ? String(options.deviceHost) : '';
+  let deviceBoundPort = null;
 
   function publicState() {
     const snap = connectionManager.getStatusSnapshot();
@@ -668,6 +671,9 @@ export function createSharedController(options = {}) {
       publicUrl: cfg.settings.publicUrl || '',
       lanIps: listLocalIpv4Candidates(),
       bindHost: mgmtBindHost,
+      bindPort: mgmtBoundPort,
+      deviceBindHost: deviceBindHost,
+      devicePort: deviceBoundPort,
       apiToken: cfg.apiToken,
       macros: cfg.macros,
       routine: routinePublic(),
@@ -2069,12 +2075,15 @@ export function createSharedController(options = {}) {
     mgmtBindHost = mgmtHost;
     const mgmtServer = createPlaneServer('management');
     const mgmtAddr = await listenHttp(mgmtServer, mgmtPort, mgmtHost);
+    mgmtBoundPort = mgmtAddr.port;
 
     let devicePort = null;
     if (options.deviceHost) {
       const deviceServer = createPlaneServer('device');
       const deviceAddr = await listenHttp(deviceServer, Number(options.devicePort || 0), options.deviceHost);
       devicePort = deviceAddr.port;
+      deviceBoundPort = deviceAddr.port;
+      deviceBindHost = String(options.deviceHost);
     }
 
     // 第 4 步：心跳、Broker sweep 与 relay-client 出站隧道全部在 WAL 恢复与本地监听完成之后启动
