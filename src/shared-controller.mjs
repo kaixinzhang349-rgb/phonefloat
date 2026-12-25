@@ -584,6 +584,7 @@ export function createSharedController(options = {}) {
           if (typeof msg.clientVersion === 'string') client.clientVersion = msg.clientVersion.slice(0, 40);
           if (Array.isArray(msg.capabilities)) client.capabilities = msg.capabilities.slice(0, 50);
         }
+        if (typeof msg.mediaSessionAuthorized === 'boolean') client.mediaSessionAuthorized = msg.mediaSessionAuthorized;
         if (typeof msg.maxVolume === 'number' && msg.maxVolume > 0) client.maxVolume = clamp(Math.round(msg.maxVolume), 1, 30);
         stateManager.updateVolumeReport(client.deviceId, msg);
         if (d && msg.model !== undefined) d.model = String(msg.model || '').slice(0, 60);
@@ -1148,6 +1149,42 @@ export function createSharedController(options = {}) {
     await configStore.flush();
   }
 
+  /* ---------------------------- U4b Relay 隧道虚拟设备桥（纯附加，不改直连路径） ---------------------------- */
+
+  function attachVirtualDevice(vClient) {
+    if (!vClient || !vClient.deviceId || stopped) return;
+    connectionManager.addDeviceSocket(vClient, vClient.deviceId);
+    const d = deviceRegistry.findById(vClient.deviceId);
+    const v = stateManager.getVolumeFor(vClient.deviceId, { volume: 8, maxVolume: 15 });
+    vClient.sendJson({ type: 'welcome', deviceId: vClient.deviceId, name: d ? d.name : 'Relay设备', volume: v.volume, maxVolume: v.maxVolume, sessionId: vClient.sessionId });
+    if (d) deviceRegistry.touch(d.id, { now: Date.now() });
+    broadcastState();
+    logEvent(`设备上线（Relay 隧道）：${d ? d.name : vClient.deviceId}`);
+  }
+
+  function handleVirtualDeviceMessage(vClient, msg) {
+    if (!vClient || vClient.closed || !msg || typeof msg !== 'object') return Promise.resolve();
+    vClient.lastSeen = Date.now(); // 虚拟客户端没有底层 socket feed，由桥显式刷新活跃时间供心跳判断
+    return handleDeviceMessage(vClient, msg);
+  }
+
+  function detachVirtualDevice(vClient, reason = '') {
+    if (!vClient) return;
+    const removed = connectionManager.removeDeviceSocket(vClient);
+    vClient.closed = true;
+    if (removed) {
+      broadcastState();
+      const d = deviceRegistry.findById(vClient.deviceId);
+      logEvent(`设备离线（Relay 隧道${reason ? '：' + String(reason).slice(0, 40) : ''}）：${d ? d.name : vClient.deviceId}`);
+    }
+  }
+
+  const relayBridge = {
+    attachVirtualDevice,
+    handleVirtualDeviceMessage,
+    detachVirtualDevice,
+  };
+
   return {
     start,
     stop,
@@ -1159,6 +1196,7 @@ export function createSharedController(options = {}) {
     commandManager,
     sceneProfileManager,
     actionEngine,
+    relayBridge,
   };
 }
 
