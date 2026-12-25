@@ -27,8 +27,39 @@ jobs:
       - name: Install locked Relay WebSocket dependency (ws@8.23.4)
         run: npm ci --prefix relay --no-audit --no-fund
 
-      - name: Full isolated Node regression suite (device, UI, scene, pairing broker, relay, R-REV-1..7, QR UI, media, AP-5)
-        run: npm run test:all
+      - name: Server / protocol integration (device channel, pairing, macros, API)
+        run: node tools/device-test.mjs
+
+      - name: UI end-to-end (headless Chrome + simulated phone)
+        run: node tools/ui-v2-test.mjs
+
+      - name: B-stage security guardrails and V2 protocol tests (isolated, random loopback ports)
+        run: node tools/b-guard-test.mjs
+
+      - name: UI smoke (self-isolated server on random port and temp DATA_DIR; no 5173 dependency)
+        run: node tools/smoke.mjs
+
+      - name: Scene unit and integration suites
+        run: |
+          node tools/scene-unit-test.mjs
+          node tools/scene-integration-test.mjs
+          node tools/scene-ui-test.mjs
+
+      - name: Pairing broker and Relay suites
+        run: |
+          node tools/pairing-broker-test.mjs
+          node tools/relay-test.mjs
+
+      - name: AP-6a broker HTTP, WAL R-REV-1..7, QR UI and Android wiring static suites
+        run: |
+          node tools/broker-http-test.mjs
+          node tools/broker-qr-ui-test.mjs
+          node tools/android-wiring-static-test.mjs
+
+      - name: MediaSession and AP-5 cross-module integration suites
+        run: |
+          node tools/media-integration-test.mjs
+          node tools/ap5-integration-test.mjs
 
   android-tests:
     name: Android assembleDebug + JVM unit tests (JDK 17 / Gradle 8.9 / SDK 34)
