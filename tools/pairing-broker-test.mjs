@@ -460,6 +460,17 @@ async function main() {
     && !eRoleGuard.broker.verifyRelayTicket({ credential: devTkDel2.relayTicket, role: 'device' }).ok
     && eRoleGuard.broker.verifyRelayTicket({ credential: ctlTkKeep.relayTicket, role: 'controller' }).ok);
 
+  // 回归：签新票触发容量预清理后，已使用但 TTL 未到的旧票重放仍返回 CREDENTIAL_REUSED 而非 INVALID_CREDENTIAL
+  const eReplayCode = setupEnv();
+  const repDev = eReplayCode.deviceRegistry.addDevice({ name: '重放码机', tokenHash: sha('pfd_rep_' + '9'.repeat(43)) });
+  const repTk1 = eReplayCode.broker.issueDeviceTicket({ deviceId: repDev.id });
+  eReplayCode.broker.verifyRelayTicket({ credential: repTk1.relayTicket, role: 'device', deviceId: repDev.id });
+  eReplayCode.broker.issueControllerTicket({ controllerId: 'ctrl-other-prune' });
+  eReplayCode.broker.issueDeviceTicket({ deviceId: repDev.id });
+  const repAgain = eReplayCode.broker.verifyRelayTicket({ credential: repTk1.relayTicket, role: 'device', deviceId: repDev.id });
+  check('回归保护：容量预清理不误删未过期已用票据，重放仍精确返回 CREDENTIAL_REUSED',
+    !repAgain.ok && repAgain.errorCode === 'CREDENTIAL_REUSED');
+
   /* ---------- 10. 容量上限与 sweep 清理 ---------- */
   let capClock = 50_000_000;
   const eCap = setupEnv({ maxActiveSessions: 2, maxTickets: 2, nowFn: () => capClock, ttlMs: 5000, ticketTtlMs: 5000 });

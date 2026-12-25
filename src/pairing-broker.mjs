@@ -475,9 +475,11 @@ export function createPairingBroker({
   }
 
   function pruneTickets() {
+    // 容量预清理只移除已过期票据；已核销但未过 TTL 的票据必须保留在表中，
+    // 否则重放已用票据会因查不到记录而返回 INVALID_CREDENTIAL 而非精确的 CREDENTIAL_REUSED。
     const nowMs = now();
     for (const [h, t] of Array.from(tickets.entries())) {
-      if (t.used || nowMs >= t.expiresAt) tickets.delete(h);
+      if (nowMs >= t.expiresAt) tickets.delete(h);
     }
   }
 
@@ -527,7 +529,7 @@ export function createPairingBroker({
     let removedCount = 0;
     if (typeof deviceId === 'string' && deviceId) {
       for (const [h, t] of Array.from(tickets.entries())) {
-        if (t.role === 'device' && t.deviceId === deviceId) {
+        if (t.role === 'device' && t.deviceId === deviceId && !t.used) {
           tickets.delete(h);
           removedCount += 1;
         }
