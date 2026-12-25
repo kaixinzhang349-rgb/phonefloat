@@ -290,8 +290,11 @@ async function main() {
     ['st-dev-1', { role: 'device', deviceId: 'd_static_1', controllerId: 'ctrl-static' }],
     ['st-dev-2', { role: 'device', deviceId: 'd_static_1', controllerId: 'ctrl-static' }],
     ['st-dev-big', { role: 'device', deviceId: 'd_static_2', controllerId: 'ctrl-static' }],
+    ['st-dev-3', { role: 'device', deviceId: 'd_static_1', controllerId: 'ctrl-static' }],
     ['st-ctrl-1', { role: 'controller', controllerId: 'ctrl-static' }],
     ['st-ctrl-2', { role: 'controller', controllerId: 'ctrl-static' }],
+    ['st-ctrl-3', { role: 'controller', controllerId: 'ctrl-static' }],
+    ['st-ctrl-4', { role: 'controller', controllerId: 'ctrl-static' }],
   ]);
   const relayClean = createRelayServer({
     host: '127.0.0.1', port: 0,
@@ -332,6 +335,45 @@ async function main() {
   await sleep(250);
   check('控制器离线期间设备发来的 ACK 被丢弃而不排队补发（重连后收不到过期 ACK，防污染新指令）',
     !cSess2.allReceived.some((m) => m.type === 'relay_from_device' && m.payload && m.payload.detail === 'late-ack-while-ctrl-offline'));
+
+  // 会话级 hello 元数据同步（修复真机只在 onOpen 发一次 hello、控制器后上线导致能力位永久丢失的真实缺陷）
+  check('设备尚未发过 hello 时，控制器快照后不会收到伪造的缓存 hello',
+    !cSess2.allReceived.some((m) => m.type === 'relay_from_device' && m.payload && m.payload.type === 'hello'));
+  cSess2.close();
+  await cSess2.waitClose();
+  await sleep(80);
+  dSess2.send({ type: 'hello', protocolVersion: 2, model: 'SessTwoPhone', capabilities: ['dedupe', 'mediaSession'], marker: 'hello-sess2' });
+  dSess2.send({ type: 'ack', id: 555, ok: true, detail: 'late-ack-sess2-offline' });
+  await sleep(80);
+  const cSess3 = makePeer(cUrl, { type: 'relay_auth', role: 'controller', credential: 'st-ctrl-3' });
+  await cSess3.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  await cSess3.wait((m) => m.type === 'relay_peer_snapshot');
+  const replayedHello2 = await cSess3.wait((m) => m.type === 'relay_from_device' && m.payload && m.payload.type === 'hello');
+  await sleep(150);
+  check('设备先于控制器上线（离线期间已发 hello）：控制器接入快照后立即收到当前会话 hello 同步，且过期 ACK 绝不补发',
+    replayedHello2.deviceId === 'd_static_1' && replayedHello2.relaySessionId === dSess2Auth.relaySessionId
+    && replayedHello2.payload.marker === 'hello-sess2' && replayedHello2.payload.capabilities.includes('mediaSession')
+    && cSess3.allReceived.filter((m) => m.type === 'relay_from_device' && m.payload && m.payload.type === 'hello').length === 1
+    && !cSess3.allReceived.some((m) => m.type === 'relay_from_device' && m.payload && m.payload.detail === 'late-ack-sess2-offline'));
+
+  // 设备换成新 relaySessionId 后，旧会话 hello 绝不跨会话泄露给控制器
+  const dSess3 = makePeer(cUrl, { type: 'relay_auth', role: 'device', credential: 'st-dev-3', deviceId: 'd_static_1' });
+  const dSess3Auth = await dSess3.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  dSess3.send({ type: 'hello', protocolVersion: 2, model: 'SessThreePhone', capabilities: ['dedupe'], marker: 'hello-sess3' });
+  await sleep(120);
+  cSess3.close();
+  await cSess3.waitClose();
+  await sleep(80);
+  const cSess4 = makePeer(cUrl, { type: 'relay_auth', role: 'controller', credential: 'st-ctrl-4' });
+  await cSess4.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  await cSess4.wait((m) => m.type === 'relay_peer_snapshot');
+  const replayedHello3 = await cSess4.wait((m) => m.type === 'relay_from_device' && m.payload && m.payload.type === 'hello');
+  await sleep(150);
+  check('设备更换 relaySessionId 后：新接入控制器只同步新会话 hello（带新会话 ID），旧会话能力缓存零残留',
+    replayedHello3.relaySessionId === dSess3Auth.relaySessionId && replayedHello3.relaySessionId !== dSess2Auth.relaySessionId
+    && replayedHello3.payload.marker === 'hello-sess3' && !replayedHello3.payload.capabilities.includes('mediaSession')
+    && cSess4.allReceived.filter((m) => m.type === 'relay_from_device' && m.payload && m.payload.type === 'hello').length === 1
+    && !cSess4.allReceived.some((m) => m.type === 'relay_from_device' && m.payload && m.payload.marker === 'hello-sess2'));
 
   const dBig = makePeer(cUrl, { type: 'relay_auth', role: 'device', credential: 'st-dev-big', deviceId: 'd_static_2' });
   await dBig.wait((m) => m.type === 'relay_auth_result' && m.ok);

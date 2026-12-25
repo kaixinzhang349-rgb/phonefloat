@@ -120,9 +120,10 @@ CREATED / AWAITING_DEVICE_CONFIRM ──TTL 到期──> EXPIRED（sweep 清理
    - 仅允许 `type ∈ {'hello','ack','pong','volume','ping'}`（其余类型如 `relay_to_device` 等隧道保留类型一律忽略或断开，防伪造隧道控制消息）。
    - 若绑定的 controller 当前在线且属于同一 `controllerId`：Relay 包装发送给 controller：
      `{ type:'relay_from_device', deviceId, relaySessionId, payload: <原设备帧> }`（`deviceId` 与 `relaySessionId` 由服务端会话填入，不可伪造）。
-   - 若绑定的 controller 当前不在线：**直接丢弃该帧**（不排队、不在控制器重连后投递过期 ACK）。
+   - 若绑定的 controller 当前不在线：**直接丢弃该实时帧**（不排队、不在控制器重连后投递过期 ACK/音量等）。
+   - **唯一会话级元数据例外（`hello` 握手同步）**：服务端在会话对象 `s` 上保留该设备当前隧道会话最近一次 `hello`（≤16KB，仅存 `hello`，绝不存 `cmd`/`ack`/`volume`；`s` 关闭或会话被替换后随旧 `s` 一并销毁，绝不跨 `relaySessionId` 复用）。原因：Android 真机只在 WebSocket `onOpen` 发送一次 `hello`，若设备先于控制器上线或控制器隧道闪断重连，实时 `hello` 被丢弃后手机不会重发，虚拟客户端会永久卡在 `protocolVersion=1, capabilities=[]`。因此控制器认证成功下发快照后，Relay 会紧接快照按 `relay_from_device`（携带该设备当前 `relaySessionId` 与 `s.lastHello`）向控制器同步各在线设备当前会话的最近 `hello`；若某设备尚无 `hello` 则不发送。
 3. **会话感知与控制面消息**（Relay → Controller）：
-   - 控制器认证成功 → 立即下发 `{ type:'relay_peer_snapshot', devices: [ { deviceId, relaySessionId }, ... ] }`（当前绑定在该 `controllerId` 下的所有在线设备）。
+   - 控制器认证成功 → 立即下发 `{ type:'relay_peer_snapshot', devices: [ { deviceId, relaySessionId }, ... ] }`（当前绑定在该 `controllerId` 下的所有在线设备），随后立即按上文规则同步各会话缓存的最近 `hello`（`relay_from_device` 形式，保持同一 `relaySessionId`）。
    - 设备上线/顶号替换 → 向绑定 controller 发 `{ type:'relay_peer', event:'up', deviceId, relaySessionId }`。
    - 设备下线（仅当前 Map 会话关闭）→ 向绑定 controller 发 `{ type:'relay_peer', event:'down', deviceId, relaySessionId }`。
    - 隧道内心跳：Relay 定期发送协议 ping（`ws.ping()`），30s 未收到 pong 终止连接；客户端发来的 JSON `{type:'ping'}` 由 Relay 回 `{type:'pong'}`（隧道控制消息，不路由到对端）。
@@ -164,7 +165,7 @@ CREATED / AWAITING_DEVICE_CONFIRM ──TTL 到期──> EXPIRED（sweep 清理
 ### 4.3 Relay 重启恢复语义（隔离测试验证）
 1. Relay 进程/实例停止 → `relay-client` 检测到 `close` → 立即标记隧道断开、拆除所有 `vClient`（所有 pending 指令变 `UNKNOWN` 且不重发）、开始指数退避重连（初始 `reconnectBaseMs`，上限 `reconnectMaxMs`，带少量抖动）。
 2. 新 Relay 实例在新随机端口启动 → `relay-client` 的 `getUrl()` 动态返回最新 URL → 自动重连并发送新的首帧认证票据（注意：单次核销 `relayTicket` 在重连时需要新票据——因此 `relay-client` 支持注入 `getCredential: async () => string` 函数，每次重连由调用方/Broker 签一张新一次性票据，**避免重连使用已消费票据被拒**！）。
-3. 模拟手机在 Relay 重启后重连新 Relay → Relay 下发 `relay_peer_snapshot` / `relay_peer up` → `relay-client` 重新挂接 `vClient` → 新指令恢复下发；旧 `commandId` 绝不重发。
+3. 模拟手机在 Relay 重启后重连新 Relay → Relay 下发 `relay_peer_snapshot` / `relay_peer up`（若手机先于控制器上线且已在当前隧道会话发过 `hello`，Relay 在快照后立即以 `relay_from_device` 同步该会话最近 `hello` 恢复 `protocolVersion=2` 与 `capabilities`）→ `relay-client` 挂接 `vClient` 并恢复能力元数据 → 新指令恢复下发；旧 `commandId` 与过期 `ack` 绝不重发/补投。
 
 ---
 

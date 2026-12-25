@@ -7,6 +7,8 @@
  *  - VPS 不托管管理页：GET / 等所有网页与未知路径返回 404，非 /relay 的 WS 升级一律拒绝；
  *  - 首帧 JSON 票据认证（不把 token 放 URL query），身份由注入的 verifyAuth 返回且服务端会话锁定，后续不可冒充；
  *  - 零业务消息队列、零断线补发、非幂等指令绝不重发；背压超限直接拒绝写入并回报错误，不无限积压。
+ *  - 唯一会话级元数据例外：按当前设备隧道会话缓存最近一次 `hello`（协议版本/能力位握手信息，非指令非 ACK），
+ *    仅在新控制器接入（快照后）同步给控制器，设备会话关闭即销毁；绝不缓存或补发 `cmd`/`ack`/`volume`。
  */
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -177,11 +179,29 @@ export function createRelayServer(options = {}) {
     }
   }
 
+  function sendSessionHelloToController(ctrlWs, s) {
+    if (!s.lastHello || !s.deviceId || !s.relaySessionId) return;
+    if (!ctrlWs || ctrlWs.readyState !== WebSocket.OPEN) return;
+    sendJson(ctrlWs, {
+      type: 'relay_from_device',
+      deviceId: s.deviceId,
+      relaySessionId: s.relaySessionId,
+      payload: s.lastHello,
+    });
+  }
+
   function handleAuthedDeviceMessage(s, msg) {
     if (typeof msg.type !== 'string' || !DEVICE_UPLINK_TYPES.has(msg.type)) {
       // 防止设备伪造 relay_* 控制帧或注入未知类型
       onEvent('device.invalid_type', { deviceId: s.deviceId });
       return;
+    }
+    if (msg.type === 'hello') {
+      // 会话级握手元数据缓存：绑定当前 s（其 relaySessionId 由服务端生成，s 关闭即销毁，不跨会话保留）。
+      // 原因：Android 仅在 WebSocket onOpen 发一次 hello，若设备先于控制器上线或控制器隧道闪断重连，
+      // 实时转发会被“控制器离线丢弃”规则丢掉且手机不会再发，导致协议版本/能力位永久卡在 V1。
+      // 只缓存 hello，绝不缓存 cmd/ack/volume，也不向设备重发任何业务帧。
+      if (JSON.stringify(msg).length <= 16_384) s.lastHello = msg;
     }
     const ctrl = controllersById.get(s.controllerId);
     if (!ctrl || ctrl.ws.readyState !== WebSocket.OPEN) {
@@ -288,6 +308,14 @@ export function createRelayServer(options = {}) {
 
     if (s.role === 'controller') {
       sendJson(s.ws, buildSnapshotForController(s.controllerId));
+      // 控制器处理顺序：先收 snapshot 同步建好全部 vClient，再收各在线设备当前会话的最近 hello 恢复协议版本/能力位。
+      // 必须跳过在快照生成后已被替换/关闭的旧会话对象（核对 Map 引用一致），防止把旧会话 hello 发给新会话。
+      for (const dev of devicesById.values()) {
+        if (dev.controllerId === s.controllerId && devicesById.get(dev.deviceId) === dev
+          && dev.ws.readyState === WebSocket.OPEN) {
+          sendSessionHelloToController(s.ws, dev);
+        }
+      }
     } else {
       notifyController(s.controllerId, { type: 'relay_peer', event: 'up', deviceId: s.deviceId, relaySessionId: s.relaySessionId });
     }
@@ -297,7 +325,7 @@ export function createRelayServer(options = {}) {
     const ip = String((req.socket && req.socket.remoteAddress) || '');
     const s = {
       ws, remoteIp: ip, isAuthed: false, closed: false, replaced: false,
-      role: '', controllerId: '', deviceId: '', relaySessionId: '',
+      role: '', controllerId: '', deviceId: '', relaySessionId: '', lastHello: null,
       authTimer: null, isAlive: true,
     };
     connections.add(s);
