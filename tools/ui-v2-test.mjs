@@ -1,71 +1,41 @@
 #!/usr/bin/env node
 /**
- * v2 界面端到端测试：真实浏览器(无头 Chrome) + 真实 server.mjs + 模拟手机设备。
+ * v2 界面端到端测试：真实浏览器(无头 Chrome) + 隔离 server.mjs（PORT=0 随机回环端口 + 临时 DATA_DIR）+ 模拟手机设备。
  * 验证：配对与上线显示、快捷指令（上滑/静音）、自动浏览开关与计数、宏构建器保存并运行、无控制台报错。
+ * 隔离安全：浏览器使用 --remote-debugging-port=0 和私有临时 user-data-dir（DevToolsActivePort），不误连其它 Chrome。
  * 运行：node tools/ui-v2-test.mjs
  */
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { startIsolatedServer, launchChromePage, findChromeBinary } from './test-helpers.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const TOTAL_MS = 30000;
+const TOTAL_MS = 45000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const CHROME = [
-  process.env.CHROME_PATH,
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome',
-].filter(Boolean).find((p) => fs.existsSync(p));
-if (!CHROME) { console.error('未找到 Chrome/Edge，可设 CHROME_PATH'); process.exit(2); }
+if (!findChromeBinary()) { console.error('未找到 Chrome/Edge，可设 CHROME_PATH'); process.exit(2); }
 
-const PORT = 6200 + Math.floor(Math.random() * 250);
-const BASE = `http://127.0.0.1:${PORT}`;
-const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-ui-'));
-const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-ui-chrome-'));
-const DBG = 9800 + Math.floor(Math.random() * 150);
 const PAIR_CODE = '135790';
+const srv = await startIsolatedServer({ pairCode: PAIR_CODE });
+const PORT = srv.port;
+const BASE = srv.base;
+const serverLog = () => srv.serverLog();
 
-const server = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
-  cwd: ROOT,
-  env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, PAIR_CODE },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let serverLog = '';
-server.stdout.on('data', (d) => { serverLog += d.toString(); });
-server.stderr.on('data', (d) => { serverLog += d.toString(); });
-
-let chrome = null;
+let chromeHandle = null;
 let deviceWs = null;
 const deviceCmds = [];
 let deviceId = '';
 let failed = 0;
+let exiting = false;
 const checks = [];
 const check = (name, ok, extra = '') => { checks.push(Boolean(ok)); if (!ok) failed++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${extra ? '  (' + extra + ')' : ''}`); };
 
 function cleanup(code) {
+  if (exiting) return;
+  exiting = true;
   try { deviceWs && deviceWs.close(); } catch { /* ignore */ }
-  try { chrome && chrome.kill(); } catch { /* ignore */ }
-  try { server.kill(); } catch { /* ignore */ }
-  setTimeout(() => {
-    for (const dir of [DATA_DIR, PROFILE]) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
-    process.exit(code);
-  }, 500);
+  const p = chromeHandle ? chromeHandle.close() : Promise.resolve();
+  p.catch(() => {}).then(() => srv.stop()).catch(() => {}).finally(() => process.exit(code));
 }
 
 async function main() {
-  // 等服务 + 配一台模拟手机
-  for (let i = 0; i < 80; i++) {
-    try { if ((await fetch(BASE + '/health')).ok) break; } catch { /* retry */ }
-    await sleep(100);
-  }
   const pairRes = await fetch(BASE + '/api/pair', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ code: PAIR_CODE, name: '测试手机', model: 'Pixel 9', platform: 'test' }),
@@ -86,45 +56,10 @@ async function main() {
   });
   deviceWs.send(JSON.stringify({ type: 'hello', model: 'Pixel 9', android: '15', volume: 6, maxVolume: 15 }));
 
-  // 启动无头浏览器并连 CDP
-  chrome = spawn(CHROME, [
-    '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
-    `--remote-debugging-port=${DBG}`, `--user-data-dir=${PROFILE}`, '--window-size=1440,1180',
-    `${BASE}/?tab=automation`,
-  ], { stdio: 'ignore' });
-
-  let target = null;
-  for (let i = 0; i < 80 && !target; i++) {
-    try {
-      const list = await (await fetch(`http://127.0.0.1:${DBG}/json/list`)).json();
-      target = list.find((t) => t.type === 'page' && t.url.startsWith('http')) || null;
-    } catch { /* retry */ }
-    if (!target) await sleep(150);
-  }
-  if (!target) throw new Error('CDP 目标未就绪');
-
-  const cdp = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { cdp.addEventListener('open', res, { once: true }); cdp.addEventListener('error', rej, { once: true }); });
-  let seq = 0;
-  const pending = new Map();
-  const consoleErrors = [];
-  cdp.addEventListener('message', (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message)); else resolve(msg.result);
-      return;
-    }
-    if (msg.method === 'Runtime.exceptionThrown') consoleErrors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
-    if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
-  });
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++seq; pending.set(id, { resolve, reject }); cdp.send(JSON.stringify({ id, method, params }));
-  });
-  await send('Runtime.enable');
-  await send('Page.enable');
-  await sleep(900);
+  // 启动隔离无头浏览器（DevToolsActivePort 私有文件定位 CDP，严格锁定本测试页面 Origin）
+  chromeHandle = await launchChromePage(`${BASE}/?tab=automation`, { width: 1440, height: 1180 });
+  const { send, consoleErrors } = chromeHandle;
+  await sleep(1200); // 等待页面 /ws ticket 引导与首轮状态同步
 
   const script = `(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -212,13 +147,13 @@ async function main() {
   check('浏览器控制台零报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '));
 
   console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);
-  try { cdp.close(); } catch { /* ignore */ }
+  try { chromeHandle.cdp.close(); } catch { /* ignore */ }
   cleanup(failed ? 1 : 0);
 }
 
 setTimeout(() => { console.error('测试总超时'); cleanup(1); }, TOTAL_MS).unref();
 main().catch((e) => {
   console.error('测试异常：', e.message);
-  console.error('--- 服务日志 ---\n' + serverLog.slice(-2000));
+  console.error('--- 服务日志 ---\n' + serverLog().slice(-2000));
   cleanup(1);
 });

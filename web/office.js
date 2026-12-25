@@ -187,9 +187,12 @@
     if (!imgs.length || typeof window.qrcode !== 'function') return;
     if (expired || !S.pairCode || S.pairCode === '------') {
       imgs.forEach((im) => { im.style.visibility = 'hidden'; });
+      qrLastCode = '';
       return;
     }
-    if (S.pairCode === qrLastCode) { imgs.forEach((im) => { im.style.visibility = 'visible'; }); return; }
+    // 缓存键包含 publicUrl，修复只改公网地址不改配对码时二维码不刷新的问题
+    const qrCacheKey = S.pairCode + '|' + (S.publicUrl || '');
+    if (qrCacheKey === qrLastCode) { imgs.forEach((im) => { im.style.visibility = 'visible'; }); return; }
     try {
       const origin = (S.publicUrl || location.origin).replace(/\/+$/, '');
       const payload = 'phonefloat://pair?server=' + encodeURIComponent(origin) + '&code=' + encodeURIComponent(S.pairCode);
@@ -203,7 +206,7 @@
         im.style.visibility = 'visible';
         im.title = local ? '这是 127.0.0.1 地址，手机扫了连不上；请用电脑局域网 IP 打开本页（或在「接入」填公网地址）' : '手机 App「扫码配对」直接扫';
       });
-      qrLastCode = S.pairCode;
+      qrLastCode = qrCacheKey;
     } catch (e) { /* ignore */ }
   }
 
@@ -399,7 +402,7 @@
     apiExample.textContent = `curl -s -X POST http://127.0.0.1:${port}/api/command \\\n  -H "content-type: application/json" \\\n  -H "x-api-token: ${token}" \\\n  -d '{"action":"swipe","dir":"up"}'`;
     if (document.activeElement !== publicUrlInput) publicUrlInput.value = S.publicUrl || '';
     publicUrlHint.textContent = S.publicUrl
-      ? '手机 App 的服务器地址填这个；反向隧道把 /（含 /api、/device 的 WebSocket）反代到本机 5173。'
+      ? '手机 App 的服务器地址填这个；安全清单：公网入口只放行 POST /api/pair 和 /device（手机新连接优先 WSS），严禁把 / 或 /ws 或 /api/* 管理面反代到公网。'
       : '留空表示仅本机演示；手机跨网访问需在电脑侧起一条出站隧道（frp / rathole / Cloudflare Tunnel / Tailscale 等）指向本服务。';
   }
 

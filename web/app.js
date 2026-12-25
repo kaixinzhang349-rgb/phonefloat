@@ -225,11 +225,18 @@
 
     if (msg.type === 'ack' && !msg.ok) {
       log(`失败：${msg.action}${msg.detail ? ' · ' + msg.detail : ''}`, true);
-      toast(msg.detail || '指令执行失败');
+      if (msg.executionStatus === 'UNKNOWN') {
+        toast('结果未知：手机可能已执行，请确认手机状态后再决定是否重试（未自动重发）');
+      } else {
+        toast(msg.detail || '指令执行失败');
+      }
     }
   }
 
+  let connectSeq = 0;
   function connect() {
+    const seq = ++connectSeq;
+    clearTimeout(wsRetry);
     if (location.protocol === 'file:' || !location.host) {
       setConn('offline', '本地演示（无后端）');
       modeBadge.textContent = '离线';
@@ -237,36 +244,52 @@
     }
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    let ws;
-    try {
-      ws = new WebSocket(`${proto}://${location.host}/ws`);
-    } catch {
-      setConn('offline', '本地演示（无后端）');
-      return;
-    }
+    setConn('connecting', '正在连接本地服务…');
 
-    setConn('connecting', '连接本地服务…');
+    // D-03：/ws 需鉴权。同源页面先申请一次性短时 ticket，再携带 ticket 建立 WS。
+    fetch('/api/ws-ticket', { method: 'POST', cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('ticket http ' + r.status))))
+      .then((d) => {
+        if (seq !== connectSeq || !d || !d.ticket) return;
+        let ws;
+        try {
+          ws = new WebSocket(`${proto}://${location.host}/ws?ticket=${encodeURIComponent(d.ticket)}`);
+        } catch {
+          setConn('offline', '本地演示（无后端）');
+          clearTimeout(wsRetry);
+          wsRetry = setTimeout(connect, 2500);
+          return;
+        }
 
-    ws.onopen = () => {
-      socket = ws;
-      setConn('online', '已连接本地服务');
-      ws.send(JSON.stringify({ type: 'hello' }));
-    };
+        ws.onopen = () => {
+          if (seq !== connectSeq) { try { ws.close(); } catch { /* ignore */ } return; }
+          socket = ws;
+          setConn('online', '已连接本地服务');
+          ws.send(JSON.stringify({ type: 'hello' }));
+        };
 
-    ws.onmessage = (ev) => {
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch { return; }
-      handleServer(msg);
-    };
+        ws.onmessage = (ev) => {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          handleServer(msg);
+        };
 
-    ws.onclose = () => {
-      if (socket === ws) socket = null;
-      setConn('offline', '后端已断开 · 本地演示中');
-      clearTimeout(wsRetry);
-      wsRetry = setTimeout(connect, 2500);
-    };
+        ws.onclose = () => {
+          if (seq !== connectSeq) return;
+          if (socket === ws) socket = null;
+          setConn('offline', '后端已断开 · 本地演示中');
+          clearTimeout(wsRetry);
+          wsRetry = setTimeout(connect, 2500);
+        };
 
-    ws.onerror = () => { /* 随后触发 onclose */ };
+        ws.onerror = () => { /* 随后触发 onclose */ };
+      })
+      .catch(() => {
+        if (seq !== connectSeq) return;
+        setConn('offline', '后端未连接 · 本地演示中');
+        clearTimeout(wsRetry);
+        wsRetry = setTimeout(connect, 2500);
+      });
   }
 
   /* ------------------------------------------------------------------ */

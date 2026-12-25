@@ -2,6 +2,7 @@ package com.phonefloat.remote
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -22,6 +23,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 /**
  * 配对入口：填服务器地址 + 6 位配对码 → POST /api/pair 拿 token → 启动前台连接服务。
@@ -35,6 +37,14 @@ class MainActivity : Activity() {
     private lateinit var statusTv: TextView
 
     private val prefs by lazy { getSharedPreferences("pf", MODE_PRIVATE) }
+    private val pairHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+    private var pairDialog: AlertDialog? = null
+    @Volatile private var pairingInProgress = false
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
@@ -144,8 +154,42 @@ class MainActivity : Activity() {
         if (server.isEmpty() || code.isEmpty()) { toast("二维码内容不对"); return }
         serverEt.setText(server)
         codeEt.setText(code)
-        toast("已读录取配对信息，正在配对…")
-        startPair()
+        // 安全护栏（D-03 / G-4）：扫码或外部 deep link 不再免确认自动配对，必须由用户在手机上确认授权
+        showPairConfirmDialog(server)
+    }
+
+    private fun showPairConfirmDialog(server: String) {
+        pairDialog?.dismiss()
+        val name = nameEt.text.toString().trim().ifEmpty { Build.MODEL ?: "我的手机" }
+        val oldServer = prefs.getString("serverUrl", "").orEmpty()
+        val sb = StringBuilder()
+            .append("即将把这台手机授权连接到以下服务器：\n\n")
+            .append(server)
+            .append("\n\n设备名称：").append(name)
+            .append("\n\n只有确认服务器地址来源可信时才点「确认配对并连接」。未经授权的设备不能控制本手机。")
+        if (oldServer.isNotEmpty() && oldServer != server) {
+            sb.append("\n\n⚠️ 改绑警告：本机当前已绑定到另一台服务器（").append(oldServer)
+                .append("）。继续操作会覆盖现有绑定！若该二维码或链接来源不明，请点「取消」。")
+        }
+        pairDialog = AlertDialog.Builder(this)
+            .setTitle("手机端授权确认")
+            .setMessage(sb.toString())
+            .setPositiveButton("确认配对并连接") { _, _ -> startPair() }
+            .setNegativeButton("取消") { _, _ ->
+                codeEt.setText("")
+                toast("已取消配对，本机原有绑定未改变")
+            }
+            .setOnCancelListener {
+                codeEt.setText("")
+            }
+            .create()
+        pairDialog?.show()
+    }
+
+    override fun onDestroy() {
+        pairDialog?.dismiss()
+        pairDialog = null
+        super.onDestroy()
     }
 
     private fun refreshStatus() {
@@ -174,6 +218,11 @@ class MainActivity : Activity() {
             toast("请填写 6 位配对码")
             return
         }
+        if (pairingInProgress) {
+            toast("正在配对中，请稍候…")
+            return
+        }
+        pairingInProgress = true
         statusTv.text = "正在配对…"
         statusTv.setTextColor(Color.parseColor("#374151"))
 
@@ -187,7 +236,7 @@ class MainActivity : Activity() {
                     .url("$base/api/pair")
                     .post(body.toRequestBody("application/json".toMediaType()))
                     .build()
-                OkHttpClient().newCall(req).execute().use { resp ->
+                pairHttpClient.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val detail = try { JSONObject(text).optString("detail") } catch (e: Exception) { text.take(120) }
@@ -201,6 +250,7 @@ class MainActivity : Activity() {
                         .putString("deviceName", name)
                         .apply()
                     runOnUiThread {
+                        pairingInProgress = false
                         codeEt.setText("")
                         refreshStatus()
                         statusTv.text = "配对成功，正在连接…"
@@ -209,6 +259,7 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
+                    pairingInProgress = false
                     statusTv.text = "配对失败：${e.message ?: "网络错误"}"
                     statusTv.setTextColor(Color.parseColor("#B91C1C"))
                 }

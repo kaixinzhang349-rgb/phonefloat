@@ -1,122 +1,62 @@
 #!/usr/bin/env node
 /**
- * PhoneFloat 冒烟测试（零依赖）
+ * PhoneFloat 冒烟测试（零依赖，自隔离安全版）
  *
  * 用无头 Chrome / Edge 打开控制台页面，通过 DevTools 协议派发合成指针事件，
- * 验证核心交互：上滑切换、单击暂停、右键返回、音量 +、滚轮翻页、点赞。
+ * 验证核心交互：上滑切换、单击暂停、右键返回、音量 +、滚轮翻页、点赞、老板键与 PiP。
+ *
+ * 安全规则（指令 §五.9：修复测试脚本默认误连接正式服务的风险）：
+ *  1. 默认（不传 URL 参数）本脚本自己启动隔离 server.mjs（PORT=0 OS 随机回环端口 + 独立临时 DATA_DIR），
+ *     绝不再默认连接 http://127.0.0.1:5173，也不会在仓库生成 data/；
+ *  2. 若显式传入 URL 参数，目标是 5173 端口或非本机回环地址时，除非显式设置环境变量
+ *     PF_ALLOW_TARGET_SERVER=1 确认知悉风险，否则拒绝运行（退出码 2，在启动浏览器前退出）；
+ *  3. Chrome 使用 --remote-debugging-port=0 与私有临时 profile，杜绝误连其它浏览器调试端口。
  *
  * 用法：
- *   node server.mjs            # 先在另一个终端启动服务
- *   node tools/smoke.mjs       # 再运行本脚本；可用 CHROME_PATH 指定浏览器
+ *   node tools/smoke.mjs
  */
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { startIsolatedServer, launchChromePage, findChromeBinary, sleep } from './test-helpers.mjs';
 
-const CANDIDATES = [
-  process.env.CHROME_PATH,
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-].filter(Boolean);
-
-const chromePath = CANDIDATES.find((p) => fs.existsSync(p));
-if (!chromePath) {
+if (!findChromeBinary()) {
   console.error('未找到 Chrome / Edge，请设置 CHROME_PATH 后重试');
   process.exit(2);
 }
 
-const pageUrl = process.argv[2] || 'http://127.0.0.1:5173/?tab=devices'; // 演示画面/浮窗按钮在高级面板里
-const debugPort = 9400 + Math.floor(Math.random() * 200);
-const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-smoke-'));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let srv = null;
+let pageUrl = process.argv[2] || '';
 
-const child = spawn(
-  chromePath,
-  [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    `--remote-debugging-port=${debugPort}`,
-    `--user-data-dir=${profileDir}`,
-    '--window-size=1440,1080',
-    pageUrl,
-  ],
-  { stdio: 'ignore' }
-);
-
-async function waitFor(fn, timeout = 12000) {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    try {
-      const value = await fn();
-      if (value) return value;
-    } catch { /* 重试 */ }
-    await sleep(150);
+if (pageUrl) {
+  let u;
+  try { u = new URL(pageUrl); } catch { console.error('传入的 URL 不合法：' + pageUrl); process.exit(2); }
+  const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+  const isProdPort = u.port === '5173';
+  if ((isProdPort || !isLoopback) && process.env.PF_ALLOW_TARGET_SERVER !== '1') {
+    console.error(
+      `[安全拦截] smoke.mjs 拒绝连接 ${pageUrl}：该目标属于 5173 默认端口或非回环地址，可能连接正式服务与真机。\n` +
+      '如确为已隔离的测试实例，请显式设置环境变量 PF_ALLOW_TARGET_SERVER=1 后重跑。'
+    );
+    process.exit(2);
   }
-  throw new Error('等待超时');
+} else {
+  srv = await startIsolatedServer();
+  pageUrl = srv.base + '/?tab=devices';
 }
 
+let chromeHandle = null;
+let socket = null;
+let exiting = false;
 function cleanup(code) {
-  try { child.kill(); } catch { /* ignore */ }
-  setTimeout(() => {
-    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    process.exit(code);
-  }, 400);
+  if (exiting) return;
+  exiting = true;
+  try { socket && socket.close(); } catch { /* ignore */ }
+  const p = chromeHandle ? chromeHandle.close() : Promise.resolve();
+  p.catch(() => {}).then(() => (srv ? srv.stop() : Promise.resolve())).catch(() => {}).finally(() => process.exit(code));
 }
 
-let socket;
 try {
-  const target = await waitFor(async () => {
-    const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-    const list = await res.json();
-    return list.find((t) => t.type === 'page' && t.url.startsWith('http')) || null;
-  });
-
-  socket = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    socket.addEventListener('open', resolve, { once: true });
-    socket.addEventListener('error', reject, { once: true });
-  });
-
-  let seq = 0;
-  const pending = new Map();
-  const consoleErrors = [];
-
-  socket.addEventListener('message', (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message));
-      else resolve(msg.result);
-      return;
-    }
-    if (msg.method === 'Runtime.exceptionThrown') {
-      const d = msg.params.exceptionDetails;
-      consoleErrors.push(d.exception?.description || d.text || 'exception');
-    }
-    if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
-      consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
-    }
-  });
-
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = ++seq;
-      pending.set(id, { resolve, reject });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-
-  await send('Runtime.enable');
-  await send('Page.enable');
+  chromeHandle = await launchChromePage(pageUrl, { width: 1440, height: 1080 });
+  const { send, consoleErrors, cdp } = chromeHandle;
+  socket = cdp;
   await sleep(1200);
 
   const expression = `(async () => {
@@ -226,51 +166,49 @@ try {
   if (result.exceptionDetails) {
     console.error('页面脚本异常：', result.exceptionDetails.exception?.description || result.exceptionDetails.text);
     cleanup(1);
-  }
-
-  const v = result.result.value;
-  console.log('运行时结果：');
-  console.log(JSON.stringify(v, null, 2));
-
-  const checks = [
-    ['上滑后切到第 2 条', v.afterSwipeUp === '1'],
-    ['单击后暂停', v.pausedAfterTap === true],
-    ['再次单击恢复播放', v.pausedAfterSecondTap === false],
-    ['音量 +1 生效', /->\s*\d+/.test(v.volume) && Number(v.volume.split('->')[1]) === Number(v.volume.split('->')[0]) + 1],
-    ['滚轮向后翻一条', Number(v.afterWheel) === Number(v.afterSwipeUp) + 1],
-    ['点赞状态切换', v.liked === true],
-    ['点赞数 +1', Number(v.likes.split('->')[1]) === Number(v.likes.split('->')[0]) + 1],
-    ['日志记录了上滑', (v.log || []).some((t) => t.includes('上滑'))],
-    ['日志记录了返回', (v.log || []).some((t) => t === '返回')],
-    ['老板键开启伪装模式', v.stealthOn === true && v.stealthBody === true],
-    ['伪装表格可见', v.coverVisible === true],
-    ['伪装期间手势被冻结', v.stealthBlocksGesture === true],
-    ['老板键再按一次恢复', v.stealthOff === true],
-    ['无控制台报错', consoleErrors.length === 0],
-  ];
-
-  if (v.pipOpened) {
-    checks.push(
-      ['浮窗文档带 pip-body 样式类', String(v.pipBodyClass || '').includes('pip-body')],
-      ['浮窗内按钮文案变为「收回」', v.floatLabelInPip === '收回'],
-      ['关闭浮窗后面板回到停靠区', v.backInDock === true],
-      ['收回后按钮文案恢复为「浮窗」', v.floatLabelAfterClose === '浮窗']
-    );
   } else {
-    console.log('INFO  当前无头环境未实际打开浮窗：', v.pipNote || '浏览器未允许 Document PiP');
-  }
+    const v = result.result.value;
+    console.log('运行时结果：');
+    console.log(JSON.stringify(v, null, 2));
 
-  let failed = 0;
-  for (const [name, ok] of checks) {
-    if (!ok) failed++;
-    console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`);
-  }
-  if (consoleErrors.length) console.log('控制台错误：', consoleErrors);
+    const checks = [
+      ['上滑后切到第 2 条', v.afterSwipeUp === '1'],
+      ['单击后暂停', v.pausedAfterTap === true],
+      ['再次单击恢复播放', v.pausedAfterSecondTap === false],
+      ['音量 +1 生效', /->\s*\d+/.test(v.volume) && Number(v.volume.split('->')[1]) === Number(v.volume.split('->')[0]) + 1],
+      ['滚轮向后翻一条', Number(v.afterWheel) === Number(v.afterSwipeUp) + 1],
+      ['点赞状态切换', v.liked === true],
+      ['点赞数 +1', Number(v.likes.split('->')[1]) === Number(v.likes.split('->')[0]) + 1],
+      ['日志记录了上滑', (v.log || []).some((t) => t.includes('上滑'))],
+      ['日志记录了返回', (v.log || []).some((t) => t === '返回')],
+      ['老板键开启伪装模式', v.stealthOn === true && v.stealthBody === true],
+      ['伪装表格可见', v.coverVisible === true],
+      ['伪装期间手势被冻结', v.stealthBlocksGesture === true],
+      ['老板键再按一次恢复', v.stealthOff === true],
+      ['无控制台报错', consoleErrors.length === 0],
+    ];
 
-  socket.close();
-  cleanup(failed ? 1 : 0);
+    if (v.pipOpened) {
+      checks.push(
+        ['浮窗文档带 pip-body 样式类', String(v.pipBodyClass || '').includes('pip-body')],
+        ['浮窗内按钮文案变为「收回」', v.floatLabelInPip === '收回'],
+        ['关闭浮窗后面板回到停靠区', v.backInDock === true],
+        ['收回后按钮文案恢复为「浮窗」', v.floatLabelAfterClose === '浮窗']
+      );
+    } else {
+      console.log('INFO  当前无头环境未实际打开浮窗：', v.pipNote || '浏览器未允许 Document PiP');
+    }
+
+    let failed = 0;
+    for (const [name, ok] of checks) {
+      if (!ok) failed++;
+      console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`);
+    }
+    if (consoleErrors.length) console.log('控制台错误：', consoleErrors);
+
+    cleanup(failed ? 1 : 0);
+  }
 } catch (err) {
   console.error('冒烟测试失败：', err.message || err);
-  try { if (socket) socket.close(); } catch { /* ignore */ }
   cleanup(1);
 }

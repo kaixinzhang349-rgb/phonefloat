@@ -1,33 +1,28 @@
 #!/usr/bin/env node
 /**
- * v2 服务端集成测试（零依赖）：起一个临时服务（独立端口 + 临时 DATA_DIR + 固定配对码），
+ * v2 服务端集成测试（零依赖）：起一个隔离临时服务（PORT=0 OS 分配随机回环端口 + 独立临时 DATA_DIR + 固定测试配对码），
  * 用 Node 22 内置 WebSocket / fetch 同时扮演浏览器、手机设备，验证：
- * 配对鉴权、多设备、指令与 ack、自动浏览、快捷宏、HTTP API、持久化、离线回退。
+ * 配对鉴权、多设备、指令与 ack、自动浏览、快捷宏、HTTP API、持久化、锁定与离线（D-04）。
+ *
+ * 隔离安全（新指令 §一 / §五.9）：
+ *  - 测试凭据由测试辅助函数从本测试临时 config.json 读取并通过 /api/ws-ticket 换取一次性 ticket 注入（D-04），
+ *    被测 server.mjs 没有测试后门；
+ *  - 所有设备均为模拟 WS 连接，绝不连接真机或默认 5173 端口。
  *
  * 运行：node tools/device-test.mjs
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { startIsolatedServer, connectBrowserWs } from './test-helpers.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const PORT = 5600 + Math.floor(Math.random() * 300);
-const BASE = `http://127.0.0.1:${PORT}`;
-const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-test-'));
 const PAIR_CODE = '246810';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
-  cwd: ROOT,
-  env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, PAIR_CODE },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let serverLog = '';
-child.stdout.on('data', (d) => { serverLog += d.toString(); });
-child.stderr.on('data', (d) => { serverLog += d.toString(); });
+const server = await startIsolatedServer({ pairCode: PAIR_CODE });
+const PORT = server.port;
+const BASE = server.base;
+const DATA_DIR = server.dataDir;
+const serverLog = server.serverLog;
 
 let failed = 0;
 const results = [];
@@ -109,20 +104,15 @@ async function pairDevice(code, name, model) {
 }
 
 const cleanup = () => {
-  try { child.kill(); } catch { /* ignore */ }
-  setTimeout(() => {
-    try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
-    process.exit(failed ? 1 : 0);
-  }, 300);
+  server.stop().finally(() => process.exit(failed ? 1 : 0));
 };
 
 (async () => {
   try {
     await waitHealth();
 
-    // 1) 浏览器连接
-    const browser = makeWs(`ws://127.0.0.1:${PORT}/ws`);
-    await browser.open();
+    // 1) 浏览器连接（D-04：由测试辅助函数注入测试专用凭据）
+    const browser = await connectBrowserWs(server);
     browser.send({ type: 'hello' });
     const hello = await browser.wait((m) => m.type === 'hello', 'hello');
     check('初始后端为 mock，返回固定配对码', hello.mode === 'mock' && hello.pairCode === PAIR_CODE);
@@ -165,7 +155,7 @@ const cleanup = () => {
     const a1 = await browser.wait((m) => m.type === 'ack' && m.action === 'swipe', '浏览器收到 ack');
     check('浏览器收到设备 ack', a1.ok === true);
 
-    // 6) 双设备：换配对码 → 配设备 2 → 选择设备 1
+    // 6) 双设备：换配对码 → 配设备 2 → 不抢占 → 显式切换双向验证
     browser.send({ type: 'newPairCode' });
     const pair2 = await browser.wait((m) => m.type === 'pair' && m.code !== pairMsg.code, '第二个配对码');
     const p2 = await pairDevice(pair2.code, '备用机', 'Mi 15');
@@ -174,8 +164,13 @@ const cleanup = () => {
     const dev2 = makeWs(`ws://127.0.0.1:${PORT}/device?token=${encodeURIComponent(p2.data.token)}`);
     await dev2.open();
     dev2.send({ type: 'hello', model: 'Mi 15', android: '15', volume: 5, maxVolume: 15 });
-    const s2 = await browser.wait((m) => m.type === 'state' && m.devices.length === 2 && m.devices.every((d) => d.online) && m.activeDeviceId === p2.data.deviceId, '设备2成为当前');
-    check('第二台设备上线后自动成为当前设备', s2.activeDeviceId === p2.data.deviceId && s2.device === '备用机');
+    const s2 = await browser.wait((m) => m.type === 'state' && m.devices.length === 2 && m.devices.every((d) => d.online) && m.activeDeviceId === p1.data.deviceId, '设备2上线不抢占');
+    // 【D-04 断言差异说明】原断言为「第二台设备上线后自动成为当前设备」，与 D-04「新设备上线不得抢占用户手动选择的设备」冲突，故更新为：
+    check('第二台设备上线不抢占当前已选设备（D-04）', s2.activeDeviceId === p1.data.deviceId && s2.device === '测试手机');
+    // 同时补充显式切换双向覆盖，保证原「多设备可切换」业务测试不缩水：
+    browser.send({ type: 'selectDevice', id: p2.data.deviceId });
+    const s2b = await browser.wait((m) => m.type === 'state' && m.activeDeviceId === p2.data.deviceId, '显式切到设备2');
+    check('可显式选择切换到第二台设备', s2b.device === '备用机');
 
     browser.send({ type: 'selectDevice', id: p1.data.deviceId });
     const s3 = await browser.wait((m) => m.type === 'state' && m.activeDeviceId === p1.data.deviceId, '切回设备1');
@@ -188,7 +183,7 @@ const cleanup = () => {
     await sleep(150);
     check('指令只发给当前选中的设备', !dev2.hasQueued((m) => m.type === 'cmd'));
 
-    // 7) 设置音量 → state 广播
+    // 7) 设置音量 → state 广播（确认 ack 成功后才提交真实音量缓存）
     browser.send({ type: 'cmd', action: 'setVolume', value: 3 });
     const c3 = await dev1.wait((m) => m.type === 'cmd' && m.action === 'setVolume' && m.value === 3, '设备1收到 setVolume');
     dev1.send({ type: 'ack', id: c3.id, ok: true });
@@ -245,13 +240,21 @@ const cleanup = () => {
     check('配置持久化：设备数/宏数正确', cfg.devices.length === 2 && cfg.macros.length === 5);
     check('设备 token 仅保存 sha256 哈希，不落明文', !cfgText.includes(p1.data.token) && !cfgText.includes(p2.data.token) && cfg.devices.every((d) => /^[0-9a-f]{64}$/.test(d.tokenHash)));
 
-    // 12) 设备全部离线 → 回退 mock
+    // 12) 设备全部离线：UI 无在线目标展示，但指令路由锁定目标返回 OFFLINE 不静默执行 Mock（D-04）
     dev1.close();
     dev2.close();
-    const s6 = await browser.wait((m) => m.type === 'state' && m.mode === 'mock' && m.devices.every((d) => !d.online), '离线回退', 4000);
-    check('设备全部离线后回退演示模式', s6.mode === 'mock' && s6.activeDeviceId === null);
+    const s6 = await browser.wait((m) => m.type === 'state' && m.mode === 'mock' && m.devices.every((d) => !d.online) && m.activeDeviceId === null, '离线状态', 4000);
+    // 【D-04 断言差异说明】保留原展示层「无在线 device 时 mode=mock、activeDeviceId=null」断言，但移除「隐含指令回退 mock 执行」语义：
+    check('设备全部离线后无在线 device 目标（展示层无在线连接）', s6.mode === 'mock' && s6.activeDeviceId === null);
+    const offRes = await fetch(BASE + '/api/command', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-token': hello.apiToken },
+      body: JSON.stringify({ action: 'swipe', dir: 'up' }),
+    });
+    const offJson = await offRes.json();
+    check('锁定目标离线时指令返回 OFFLINE 且不执行 Mock（D-04）', offJson.ok === false && offJson.errorCode === 'OFFLINE' && offJson.status === 'OFFLINE');
 
-    // 13) 用旧 token 重新连接（重启后可复用）
+    // 13) 用旧 token 重新连接（锁定目标重连自动恢复控制）
     const dev1b = makeWs(`ws://127.0.0.1:${PORT}/device?token=${encodeURIComponent(p1.data.token)}`);
     await dev1b.open();
     const s7 = await browser.wait((m) => m.type === 'state' && m.mode === 'device' && m.activeDeviceId === p1.data.deviceId, '旧 token 重连', 4000);
@@ -296,7 +299,7 @@ const cleanup = () => {
     const runJ = await runRes.json();
     check('HTTP POST /api/macros/run 可运行宏', runRes.status === 200 && runJ.ok === true && runJ.name === '一键静音');
 
-    // 17) API token 轮换：新 token 生效、旧 token 立即失效
+    // 17) API token 轮换：新 token 生效、旧 token 立即失效（仅隔离测试实例）
     const rotRes = await fetch(BASE + '/api/token/rotate', { method: 'POST', headers: hdr, body: '{}' });
     const rotJ = await rotRes.json();
     const newTok = rotJ.apiToken;
@@ -318,7 +321,7 @@ const cleanup = () => {
   } catch (e) {
     failed++;
     console.error('测试异常：', e.message);
-    console.error('--- 服务日志 ---\n' + serverLog.slice(-2500));
+    console.error('--- 服务日志 ---\n' + serverLog().slice(-2500));
   }
 
   console.log(`\n${results.length - failed}/${results.length} 项通过`);

@@ -32,9 +32,9 @@
 
 ## 2.0 新增功能（按办公人群）
 
-- **摸鱼党**：置顶浮窗、中性标题「工作台」、老板键 `` ` `` / `~` / `Esc` 秒切「周报汇总.xlsx」、一键静音 / 暂停、手机端不截屏不扫码。
+- **摸鱼党**：置顶浮窗、中性标题「工作台」、老板键 `` ` `` / `~` / `Esc` 秒切「周报汇总.xlsx」、一键静音 / 暂停、手机端不截屏（0.2.2 起支持 App 内扫码配对）。
 - **内容 / 运营**：**自动浏览**（循环上滑，间隔 1–300s、抖动 0–50%，服务端执行、计数、可停）；**快捷指令** 8 个（上/下滑、暂停、返回、主页、静音、音量±）；**快捷宏** 可拼「上滑 × N + 点赞位点击（X 93%, Y 63%）+ 等待」。
-- **会议 / 专注**：内置宏「会议模式（静音+暂停）」「一键静音」「返回桌面」「刷两条 + 暂停」；全局快捷键 `↑/↓`、`Backspace`、`+/-`、空格、`` ` ``。
+- **会议 / 专注**：内置宏「会议模式（静音+暂停）」「一键静音」「返回桌面」「刷两条 + 暂停」；**页面内快捷键**（仅控制台窗口聚焦且非输入框时生效，非 OS 全局快捷键）`↑/↓`、`Backspace`、`+/-`、空格、`` ` ``。
 - **多设备 / 开发**：设备列表（在线状态、当前设备、选用、改名、移除）；6 位配对码（10 分钟有效、用后轮换、1 分钟最多失败 8 次）；设备 token 仅存 SHA-256；**HTTP API** `POST /api/command` + `GET /api/status`（`x-api-token`）。
 - **手机只联网**：Android App 主动出站连 `wss://…/device`，手机不开放端口；不需要热点、USB、蓝牙、ADB；数据走自己的 4G/5G。
 
@@ -62,7 +62,7 @@ node tools/sim-phone.mjs --server http://127.0.0.1:5173 --code <配对码> --nam
 
 ## 接入真 Android 手机（手机只联网 + 反向隧道）
 
-> ⚠️ **不要把 `server.mjs` 的 5173 端口直接暴露公网**：`/`、`/ws`、`/api/command` 是本机管理面，没有登录。公网入口**只反代 `/api/pair` 和 `/device` 两个路径**（下面 Nginx 示例已按这个限制配置）。
+> ⚠️ **不要把 `server.mjs` 的 5173 端口直接暴露公网**：`/`、`/ws` 与 `/api/*` 管理面只允许本机回环访问（`/api/*` 有 `apiToken` 鉴权，`/ws` 自 B 阶段起也要求一次性 ticket 或 token 与同源 Origin 校验，`/` 本身无登录）。公网入口**只反代 `POST /api/pair` 和 `/device` 两个路径**（下面 Nginx 示例已按这个限制配置）。
 
 以 VPS + frp + Nginx 为例（≈10 分钟）：
 
@@ -102,7 +102,7 @@ server {
 }
 ```
 
-1. 手机安装 `android/` 构建的 APK（见 [android/README.md](android/README.md)；本机无 Android SDK，未实际编译，协议已用模拟设备验证）。
+1. 手机安装 `android/` 构建的 APK（见 [android/README.md](android/README.md)；历史构建记录与包内 `PhoneFloat-0.2.2-debug.apk` 表明 debug APK 已用 Gradle 8.9 + JDK 17 + SDK 34 编译过，请优先确认签名 keystore 与真机已装 APK 一致后覆盖升级）。
 2. App 填服务器地址 `https://pf.example.com` + 控制台「设备」页的 6 位配对码 → 配对并连接；按 App 指引开无障碍（Android 13+ 侧载需「允许受限设置」）、自启动/电池白名单；保持亮屏解锁 + 抖音在前台。
 3. 控制台设备列表出现手机 → 在线 · 当前；在「自动化」或手机面板上点「↑ 上滑 / 暂停」即真实生效。
 4. 控制台「接入」页可保存公网地址（只用于提示/复制配对信息）。手机端流量走自己的 4G/5G；电脑流量走公司宽带；只有 TLS 指令经你的中转。
@@ -120,7 +120,7 @@ docker compose logs -f phonefloat
 - `docker-compose.yml` 端口映射固定为 `127.0.0.1:5173:5173`，**不要**改成 `0.0.0.0` 暴露到办公局域网/公网。
 - `deploy/frps.toml`、`deploy/frpc.toml`、`deploy/nginx-phonefloat.conf` 是跨网入口模板：frps 必须 `proxyBindAddr="127.0.0.1"` + `auth.token`，Nginx 只放行 `POST /api/pair` 与 `/device`（其余 403），TLS 证书用 Let's Encrypt 等自备。
 - 免服务器替代：Tailscale / ZeroTier 组网（手机与电脑加入同一虚拟网，App 地址填电脑虚拟 IP 的 `http://…:5173`，需要电脑可装客户端）。
-- CI 在 `.github/workflows/ci.yml`：Ubuntu + Node 22 跑 `device-test`、`ui-v2-test`、`smoke`；Android 构建暂未纳入门禁（客户端尚未实机编译验证）。
+- CI 在 `.github/workflows/ci.yml`：Ubuntu + Node 22 跑 `device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`（`PORT=0` 随机回环端口 + 临时 `DATA_DIR`）；Android 构建暂未纳入 CI 门禁（缺仓库内 Gradle wrapper，需配置 JDK 17 / SDK 工具链后单独补充）。
 
 ## 自动化规则与协议
 
@@ -144,9 +144,10 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 
 | 命令 | 覆盖 | 最近结果（2026-12-24） |
 | --- | --- | --- |
-| `node tools/device-test.mjs` | 临时服务 + 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、双设备选择、指令/acK、音量、宏、自动浏览（含点赞策略）、宏复制/排序、HTTP API 扩展、token 轮换、审计日志、持久化哈希、离线回退、旧 token 重连 | **33/33 PASS** |
-| `node tools/smoke.mjs` | 无头 Chrome CDP：v1 交互 + 老板键 + Document PiP（需先 `node server.mjs`） | **18/18 PASS** |
-| `node tools/ui-v2-test.mjs` | 无头 Chrome + 真实服务 + 模拟手机：设备列表/当前、快捷指令、静音、自动浏览计数、宏构建器、日志、零控制台报错 | **17/17 PASS** |
+| `node tools/device-test.mjs` | 自隔离服务（`PORT=0` + 临时 `DATA_DIR`）+ 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、D-04 不抢占与显式双向选择、指令/ack、音量、宏、自动浏览（含点赞策略）、宏复制/排序、HTTP API 扩展、锁定目标离线 `OFFLINE`、持久化哈希、旧 token 重连恢复、token 轮换、审计日志 | **35/35 PASS**（隔离实测，原 33 项保留并按 D-04 更新 2 处冲突断言） |
+| `node tools/smoke.mjs` | **自起隔离服务**（无需先开 5173；拒绝无确认连接 5173）：无头 Chrome CDP v1 交互 + 老板键 + Document PiP（条件项） | **18/18 PASS**（PiP 4 条件项无头实测通过） |
+| `node tools/ui-v2-test.mjs` | 自隔离服务（`PORT=0`）+ 无头 Chrome（`--remote-debugging-port=0` 私有 profile）+ 模拟手机：设备列表/当前、快捷指令、静音、自动浏览计数、宏构建器、日志、零控制台报错 | **17/17 PASS** |
+| `node tools/b-guard-test.mjs` | B 安全护栏与 V2/D-04/D-07 专项：`/ws` ticket/Origin、一次性 ticket、64KB 帧上限/掩码/RSV/分片、畸形 URI 容错、ACK 来源校验、顶号 pending 归属、非幂等超时 UNKNOWN 不重发、配置写失败 500 回滚、设备面白名单与 fail-closed、测试脚本 5173 拦截 | **以当次运行输出为准（全隔离）** |
 
 - **已验证**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、自定义宏、HTTP API、Web 界面 + 浮窗 + 老板键、无头浏览器端到端。
 - **未验证**：真实 Android 手机安装与无障碍手势（debug APK 已在本机用 Gradle 8.9 + JDK 17 + SDK 34 编译成功，2026-12-24，`app-debug.apk` 1.37 MB，未真机验证）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路；真实网络下延迟。
@@ -167,7 +168,8 @@ phonefloat/
 ├─ docs/
 │  ├─ 方案梳理.md           # 需求/方案对比/隔离/风险/路线（v1.0）
 │  └─ 功能矩阵.md           # 2.0 功能 × 人群 × 部署/协议速查
-├─ android/                # 手机端 Kotlin 工程（未编译验证，见 android/README.md）
+├─ src/                    # B 阶段模块化核心（config/registry/state/command/connection/backends/protocol/codec 等，零依赖）
+├─ android/                # 手机端 Kotlin 工程（B 在隔离副本增改去重/确认弹窗等源码；当前环境无 JDK/SDK 未重新编译）
 ├─ web/
 │  ├─ index.html           # 控制台 + 四页签（设备/自动化/接入/场景）+ 伪装表格
 │  ├─ style.css            # 深色 UI + 模拟信息流 + 浮窗 + 2.0 组件
@@ -175,8 +177,10 @@ phonefloat/
 │  └─ office.js            # 2.0 扩展：设备/配对/自动浏览/宏/接入
 ├─ tools/
 │  ├─ sim-phone.mjs        # 模拟手机（配对 + /device + 自动 ack）
-│  ├─ device-test.mjs      # 服务端集成测试（23 项）
-│  ├─ smoke.mjs            # v1 界面冒烟（18 项，需 5173 服务在跑）
+│  ├─ test-helpers.mjs     # 隔离测试辅助层（PORT=0、临时 DATA_DIR、WS ticket 注入、CDP DevToolsActivePort）
+│  ├─ device-test.mjs      # 服务端集成测试（35 项，含 D-04 锁定/离线断言）
+│  ├─ b-guard-test.mjs     # B 阶段安全护栏与 V2 专项测试
+│  ├─ smoke.mjs            # v1 界面冒烟（自隔离 14+4 条件项，默认不碰 5173）
 │  └─ ui-v2-test.mjs       # v2 界面端到端（17 项）
 ├─ preview/                # main.png / automation.png / float.png / stealth.png
 └─ data/config.json        # 运行时生成（gitignore）：设备 token 哈希、宏、apiToken、公网地址
@@ -186,8 +190,8 @@ phonefloat/
 
 完整威胁模型、部署红线与漏洞报告方式见 **[SECURITY.md](SECURITY.md)**。最基本的四条：
 
-1. `/`、`/ws`、`/api/command`、`/api/status` **没有登录**，只留 `127.0.0.1`；公网入口只反代 `POST /api/pair` 与 `/device`（Nginx 模板其余一律 403）。
-2. 配对码 6 位 + 10 分钟过期 + 用后自动轮换 + 失败限速（8 次/分钟 → 429）；高对抗环境请加 VPN/访问控制或改用组网。
+1. 管理面（`/`、`/ws`、`/api/*`）只监听 `127.0.0.1`（局域网直连请用独立设备面监听器 `DEVICE_HOST` 指定内网网卡 IP，设备面仅放行 `POST /api/pair` 与 `/device`）；`/ws` 需一次性 ticket 或 token 且校验同源 Origin；`/api/*` 需 `apiToken`；公网入口只反代 `POST /api/pair` 与 `/device`（Nginx 模板其余一律 403）。
+2. 配对码 6 位 + 10 分钟过期 + 用后自动轮换 + 按来源 IP 分桶失败限速（8 次/分钟 → 429；`PAIR_CODE` 固定环境变量仅限本地隔离测试，永不过期，正式环境禁用）；高对抗环境请加 VPN/访问控制或改用组网。
 3. `data/config.json` 含明文 API token 与设备 token 哈希，已加入 `.gitignore`；不要提交、不要随包分发；换 token 可删除对应字段/设备后重启。
 4. 仅用于你拥有或获授权的设备，遵守公司 IT 规定；老板键/低调模式只隐藏本机界面，不会隐藏电脑到中转服务器的那条 TLS 连接。
 
@@ -197,7 +201,7 @@ phonefloat/
 - 手机端无障碍/保活是最大变数：侧载受限设置、厂商杀后台、锁屏、无障碍被系统关都会让 `ack` 变 false 或设备离线；手机端会带原因，控制台日志会显示「失败：…」。
 - 公网部署必须按上面 Nginx 只放 `/api/pair` 与 `/device`；直接映射 5173 等于把无鉴权的控制台/API 放公网。frp 的 `proxyBindAddr` 要设 `127.0.0.1`，VPS 防火墙不要放行 7010。
 - 配对码 6 位 + 失败限速（8 次/分钟）+ 10 分钟过期，仍属轻量防暴力，不是企业级认证；高安全场景换长随机码或前置 VPN/组网。
-- `android/` 代码**未经编译验证**（无 Android Studio/SDK 环境）；若 Gradle 版本不匹配，按 Android Studio 提示调整 AGP/Kotlin/Gradle 版本即可。
+- 0.2.2 debug APK 历史上已用 Gradle 8.9 + JDK 17 + SDK 34 编译（2026-12-24 记录）；本隔离副本 B 阶段新增/修改的 Kotlin 代码因当前环境无 JDK/Android SDK（且未获批安装工具链）尚未重新编译与真机验证，使用前必须在具备工具链的环境 `assembleDebug` 验证并核对 keystore。
 - 后端仍是单进程内存态（在线设备、pending、自动浏览/宏运行态）；重启服务后设备会重连、token/宏/设置仍在。
 
 ## 开源发布清单 / Roadmap

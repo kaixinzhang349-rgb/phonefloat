@@ -9,6 +9,7 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 COPY --chown=node:node package.json server.mjs ./
+COPY --chown=node:node src ./src
 COPY --chown=node:node web ./web
 
 RUN mkdir -p /data && chown -R node:node /data

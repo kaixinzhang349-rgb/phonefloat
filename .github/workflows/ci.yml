@@ -30,16 +30,13 @@ jobs:
       - name: UI end-to-end (headless Chrome + simulated phone)
         run: node tools/ui-v2-test.mjs
 
-      - name: Legacy UI smoke (needs server on 127.0.0.1:5173)
-        run: |
-          node server.mjs &
-          SERVER_PID=$!
-          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:5173/health >/dev/null 2>&1 && break
-            sleep 0.3
-          done
-          node tools/smoke.mjs
+      - name: B-stage security guardrails and V2 protocol tests (isolated, random loopback ports)
+        run: node tools/b-guard-test.mjs
 
-      # Android APK build is intentionally not gated yet: the client has not been
-      # compiled on a real device by the maintainers. See CONTRIBUTING.md.
+      - name: UI smoke (self-isolated server on random port and temp DATA_DIR; no 5173 dependency)
+        run: node tools/smoke.mjs
+
+      # Android APK build is not yet in CI gating: this repository does not commit a Gradle
+      # wrapper, and Kotlin build verification requires an explicitly provisioned JDK 17 /
+      # Android SDK toolchain. Debug APK 0.2.2 has been built previously (see README), and
+      # adding a dedicated android-build CI job is tracked separately from Node tests.

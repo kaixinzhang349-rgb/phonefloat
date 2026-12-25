@@ -10,10 +10,11 @@
   "scripts": {
     "start": "node server.mjs",
     "start:adb": "node server.mjs --adb",
-    "test": "node tools/device-test.mjs && node tools/ui-v2-test.mjs",
+    "test": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/b-guard-test.mjs",
     "test:ui": "node tools/ui-v2-test.mjs",
+    "test:guard": "node tools/b-guard-test.mjs",
     "test:smoke": "node tools/smoke.mjs",
-    "test:all": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/smoke.mjs",
+    "test:all": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/b-guard-test.mjs && node tools/smoke.mjs",
     "sim": "node tools/sim-phone.mjs"
   }
 }

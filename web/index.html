@@ -324,7 +324,7 @@
         <div class="tab-panel" data-panel="access">
           <section class="card">
             <h3>公网入口（给手机 App 填）</h3>
-            <p>手机跨网访问需要一个入口。在电脑侧起一条反向隧道（frp / rathole / Cloudflare Tunnel / Tailscale 等）指向本服务，把公网地址填在这里，配对时显示。</p>
+            <p>手机跨网访问需要一个入口。公网反代/隧道<strong>只放行 <code>POST /api/pair</code> 和 <code>/device</code></strong>，严禁反代网页根路径 <code>/</code> 或管理 WS <code>/ws</code>。把公网地址填在这里配对时显示。</p>
             <div class="row">
               <input class="field" id="publicUrlInput" type="url" placeholder="https://your-domain.example" spellcheck="false">
               <button class="btn-ghost" id="btnSavePublicUrl" type="button">保存</button>
