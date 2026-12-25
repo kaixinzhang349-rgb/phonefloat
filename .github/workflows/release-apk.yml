@@ -95,23 +95,41 @@ jobs:
           print(f"CI build versionName={ver}, versionCode={vc}")
           PY
 
-      # 注意：不修改 ANDROID_USER_HOME / ANDROID_SDK_HOME 的值（AGP 会拒绝彼此路径冲突的变量组合导致 AndroidLocationsException），
-      # 而是把固定测试 keystore 覆盖到所有默认或已配置的 debug.keystore 位置，AGP 检测到文件存在即直接使用。
+      # 注意：不修改 ANDROID_USER_HOME / XDG_CONFIG_HOME 等环境变量的值（AGP 会拒绝彼此冲突的变量组合而抛 AndroidLocationsException）。
+      # AGP 8.5.2 KeystoreHelper.defaultDebugKeystoreLocation 走 AndroidLocationsProvider.getPrefsLocation()：
+      # 先查 ANDROID_USER_HOME/ANDROID_PREFS_ROOT/ANDROID_SDK_HOME，再按 TEST_TMPDIR → XDG_CONFIG_HOME → user.home → HOME 顺序取首个可用目录拼 .android。
+      # GitHub ubuntu-latest 预设了 XDG_CONFIG_HOME=/home/runner/.config（优先级高于 ~/.android），因此必须把固定测试 keystore 覆盖到全部候选路径。
       - name: Pin CI debug keystore so release APKs can overwrite-install across versions
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.android"
-          cp android/ci/debug.keystore "$HOME/.android/debug.keystore"
+          KS=android/ci/debug.keystore
+          copy_ks() {
+            local target="$1"
+            mkdir -p "$(dirname "$target")"
+            cp "$KS" "$target"
+            chmod 600 "$target" 2>/dev/null || true
+          }
+          copy_ks "$HOME/.android/debug.keystore"
+          JUSER="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/user\.home/ {print $2; exit}' || true)"
+          if [ -n "$JUSER" ]; then copy_ks "$JUSER/.android/debug.keystore"; fi
           if [ -n "${ANDROID_USER_HOME:-}" ]; then
-            mkdir -p "$ANDROID_USER_HOME"
-            cp android/ci/debug.keystore "$ANDROID_USER_HOME/debug.keystore"
+            copy_ks "$ANDROID_USER_HOME/debug.keystore"
+            copy_ks "$ANDROID_USER_HOME/.android/debug.keystore"
+          fi
+          if [ -n "${ANDROID_PREFS_ROOT:-}" ]; then
+            copy_ks "$ANDROID_PREFS_ROOT/debug.keystore"
+            copy_ks "$ANDROID_PREFS_ROOT/.android/debug.keystore"
           fi
           if [ -n "${ANDROID_SDK_HOME:-}" ]; then
-            mkdir -p "$ANDROID_SDK_HOME/.android"
-            cp android/ci/debug.keystore "$ANDROID_SDK_HOME/.android/debug.keystore"
+            copy_ks "$ANDROID_SDK_HOME/.android/debug.keystore"
           fi
-          chmod 600 "$HOME/.android/debug.keystore" || true
+          if [ -n "${TEST_TMPDIR:-}" ]; then
+            copy_ks "$TEST_TMPDIR/.android/debug.keystore"
+          fi
+          if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+            copy_ks "$XDG_CONFIG_HOME/.android/debug.keystore"
+          fi
 
       - name: Run Android JVM unit tests and assemble APK
         working-directory: android

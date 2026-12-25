@@ -234,11 +234,12 @@ for (const rel of [
   const relYml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release-apk.yml'), 'utf8');
   const pinIdx = relYml.indexOf('Pin CI debug keystore');
   const buildIdx = relYml.indexOf('gradle --no-daemon --console=plain testDebugUnitTest assembleDebug');
-  check('CI 固定测试签名资产存在、未被 gitignore 忽略，release-apk.yml 在 assembleDebug 前覆盖所有默认/已配置 debug.keystore 位置且不篡改 ANDROID_USER_HOME/SDK_HOME 变量值',
+  check('CI 固定测试签名资产存在、未被 gitignore 忽略，release-apk.yml 在 assembleDebug 前覆盖含 XDG_CONFIG_HOME 在内的全部 AGP prefs 候选路径且不篡改环境变量值',
     ksExists && !ignoredByGit && pinIdx > 0 && buildIdx > pinIdx
-    && relYml.includes('cp android/ci/debug.keystore') && relYml.includes('$HOME/.android/debug.keystore')
-    && relYml.includes('cp android/ci/debug.keystore "$ANDROID_USER_HOME/debug.keystore"')
-    && relYml.includes('cp android/ci/debug.keystore "$ANDROID_SDK_HOME/.android/debug.keystore"')
+    && relYml.includes('KS=android/ci/debug.keystore') && relYml.includes('$HOME/.android/debug.keystore')
+    && relYml.includes('$ANDROID_USER_HOME/debug.keystore') && relYml.includes('$ANDROID_PREFS_ROOT/.android/debug.keystore')
+    && relYml.includes('$ANDROID_SDK_HOME/.android/debug.keystore') && relYml.includes('$TEST_TMPDIR/.android/debug.keystore')
+    && relYml.includes('$XDG_CONFIG_HOME/.android/debug.keystore')
     && !relYml.includes('ANDROID_USER_HOME: ${{'));
 }
 
