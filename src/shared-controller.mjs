@@ -1555,8 +1555,10 @@ export function createSharedController(options = {}) {
       }
 
       if (pathname === '/api/ws-ticket') {
-        if (req.method !== 'POST') { json(res, 405, { ok: false, detail: '请使用 POST' }); return; }
+        // 提前拒绝分支同样先排干未读请求体，避免 Connection: close 时内核因接收缓冲区残留字节发 RST 导致客户端 ECONNRESET
+        if (req.method !== 'POST') { try { req.resume(); } catch { /* ignore */ } json(res, 405, { ok: false, detail: '请使用 POST' }); return; }
         if (!canIssueWsTicket(req)) {
+          try { req.resume(); } catch { /* ignore */ }
           json(res, 403, { ok: false, detail: '不允许签发 WS 凭据' });
           return;
         }
@@ -1884,14 +1886,17 @@ export function createSharedController(options = {}) {
         try {
           const u = new URL(req.url || '/', 'http://127.0.0.1');
           if (u.pathname !== '/internal/broker/verify-relay-ticket' || req.method !== 'POST') {
+            try { req.resume(); } catch { /* ignore */ }
             json(res, 404, { ok: false, errorCode: 'NOT_FOUND' }); return;
           }
           const ip = String((req.socket && req.socket.remoteAddress) || '');
           if (!isLoopbackAddress(ip)) {
+            try { req.resume(); } catch { /* ignore */ }
             json(res, 403, { ok: false, errorCode: 'FORBIDDEN' }); return;
           }
           const rl = internalRpcGuard.peek(ip);
           if (!rl.allowed) {
+            try { req.resume(); } catch { /* ignore */ }
             json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, rl.retryAfterSec)) }); return;
           }
           const authHeader = String(req.headers.authorization || '');
@@ -1899,11 +1904,12 @@ export function createSharedController(options = {}) {
           const okSecret = timingSafeEq(sha(given), sha(internalBrokerSecret));
           if (!okSecret) {
             const fr = internalRpcGuard.check(ip, true);
-            if (!fr.allowed) { json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, fr.retryAfterSec)) }); return; }
+            if (!fr.allowed) { try { req.resume(); } catch { /* ignore */ } json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, fr.retryAfterSec)) }); return; }
+            try { req.resume(); } catch { /* ignore */ }
             json(res, 401, { ok: false, errorCode: 'UNAUTHORIZED' }); return;
           }
           const okRl = internalRpcGuard.check(ip, false);
-          if (!okRl.allowed) { json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, okRl.retryAfterSec)) }); return; }
+          if (!okRl.allowed) { try { req.resume(); } catch { /* ignore */ } json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, okRl.retryAfterSec)) }); return; }
           const body = await readJson(req, 4096);
           if (!isPlainObject(body) || typeof body.credential !== 'string' || !body.credential || typeof body.role !== 'string') {
             json(res, 400, { ok: false, errorCode: 'BAD_REQUEST' }); return;

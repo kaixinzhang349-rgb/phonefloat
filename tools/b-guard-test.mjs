@@ -184,6 +184,19 @@ const servers = [];
     }
 
     {
+      // A 类回归：提前 403 拒绝必须先排干请求体，否则大 body 残留在接收缓冲区即 close 会发 RST 使客户端 ECONNRESET
+      const bigBody = 'x'.repeat(32768);
+      const r = await rawHttp({
+        port: srvA.port,
+        method: 'POST',
+        path: '/api/ws-ticket',
+        headers: { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+        body: bigBody,
+      });
+      check('跨站 POST 携带 32KB 请求体提前被拒 403 也不触发 RST（客户端完整收到 403 与干净关闭）', r.statusCode === 403 && !r.headerText.toLowerCase().includes('access-control-allow-origin'));
+    }
+
+    {
       const browser = await connectBrowserWs(srvA);
       browser.send({ type: 'hello' });
       const hello = await browser.wait((m) => m.type === 'hello');
