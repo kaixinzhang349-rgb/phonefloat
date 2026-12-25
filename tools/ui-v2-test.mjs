@@ -114,6 +114,33 @@ async function main() {
     out.macroStatusAfter = $('#macroStatus').textContent;
     out.logTail = $$('#logList li span').slice(0, 12).map((s) => s.textContent);
     out.draftCleared = $$('#stepList li').length === 0 && $('#macroName').value === '';
+
+    // 5) 编辑已保存宏：载入名称/步骤，交换步骤顺序并保存，确保更新而非新增副本
+    const originalLi = $$('.macro-item').find((li) => li.textContent.includes('UI测试宏'));
+    originalLi.querySelector('[data-mact="edit"]').click();
+    out.editDraftLoaded = $('#macroName').value === 'UI测试宏' && $$('#stepList li').length === 2
+      && $('#macroBuilderTitle').textContent.includes('编辑宏') && !$('#btnCancelEdit').hidden;
+    $('[data-step="down"][data-index="0"]').click();
+    out.reorderedDraft = $$('#stepList li > span:first-child').map((s) => s.textContent).join('|');
+    $('#macroName').value = 'UI测试宏已改';
+    $('#btnSaveMacro').click();
+    out.editSaved = await until(() => $$('.macro-item').some((li) => li.textContent.includes('UI测试宏已改')));
+    const macrosResp = await fetch('/api/macros', { headers: { 'x-api-token': $('#apiToken').textContent } });
+    const macrosPayload = await macrosResp.json();
+    const edited = (macrosPayload.macros || []).find((m) => m.name === 'UI测试宏已改');
+    out.editedActions = edited ? edited.steps.map((s) => s.action).join(',') : '';
+    out.editUpdatedNotDuplicated = !((macrosPayload.macros || []).some((m) => m.name === 'UI测试宏')) && Boolean(edited);
+    out.editReset = $$('#stepList li').length === 0 && $('#macroName').value === '' && $('#btnCancelEdit').hidden;
+
+    // 6) 宏停止按钮：10 秒等待无需等满，点击后立即取消并复位
+    $('#macroName').value = 'UI停止宏';
+    sel.value = 'set-volume'; sel.dispatchEvent(new Event('change', { bubbles: true }));
+    $('#stepVol').value = '1'; $('#stepWait').value = '10000';
+    $('#btnAddStep').click();
+    $('#btnRunDraft').click();
+    out.stopButtonShown = await until(() => !$('#btnStopMacro').hidden && $('#macroStatus').textContent.includes('运行中'));
+    $('#btnStopMacro').click();
+    out.stopButtonWorked = await until(() => $('#btnStopMacro').hidden && $('#macroStatus').textContent === '空闲');
     return out;
   })()`;
 
@@ -144,6 +171,11 @@ async function main() {
   check('宏触发 setVolume 0 指令', deviceCmds.filter((c) => c.action === 'setVolume' && c.value === 0).length >= 2);
   check('运行后清空草稿', v.draftCleared === true);
   check('日志包含上滑 / 静音 / 宏完成', (v.logTail || []).some((t) => t.includes('上滑')) && (v.logTail || []).some((t) => t.includes('音量')) && (v.logTail || []).some((t) => t.includes('宏完成：UI测试宏')));
+  check('已有宏可载入编辑器', v.editDraftLoaded === true);
+  check('宏步骤可在草稿中上下移动', (v.reorderedDraft || '').startsWith('1. 音量设为 0') && (v.reorderedDraft || '').includes('2. 上滑'), v.reorderedDraft);
+  check('宏编辑保存为原宏更新且步骤顺序已持久化', v.editSaved === true && v.editUpdatedNotDuplicated === true && v.editedActions === 'setVolume,swipe', v.editedActions);
+  check('保存修改后编辑器恢复新建状态', v.editReset === true);
+  check('运行中显示停止宏按钮且点击后立即停止', v.stopButtonShown === true && v.stopButtonWorked === true);
   check('浏览器控制台零报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '));
 
   console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);

@@ -205,6 +205,48 @@ const cleanup = () => {
     const s5 = await browser.wait((m) => m.type === 'state' && m.volume === 0, '宏后 state', 3000);
     check('宏保存、顺序执行并广播完成', Boolean(doneEvt) && macrosMsg.macros.length === 5 && s5.volume === 0);
 
+    // 8b) 长等待中的宏可停止：已处理第 1 步后，后续 home/back 不得下发
+    browser.send({
+      type: 'saveMacro',
+      macro: { name: '可停止宏', steps: [{ action: 'setVolume', value: 1, waitMs: 10000 }, { action: 'home', waitMs: 0 }, { action: 'back', waitMs: 0 }] },
+      run: true,
+    });
+    const stopSaved = await browser.wait((m) => m.type === 'macros' && m.macros.some((x) => x.name === '可停止宏'), '可停止宏保存广播');
+    const stopMacroId = stopSaved.macros.find((x) => x.name === '可停止宏').id;
+    const stopStep = await dev1.wait((m) => m.type === 'cmd' && m.action === 'setVolume' && m.value === 1, '可停止宏第1步');
+    dev1.send({ type: 'ack', id: stopStep.id, ok: true });
+    browser.send({ type: 'stopMacro' });
+    const stopAck = await browser.wait((m) => m.type === 'macroStopAck' && m.ok === true, '停止宏 ACK');
+    const stoppedEvt = await browser.wait((m) => m.type === 'event' && m.text.includes('宏已停止：可停止宏'), '宏已停止事件', 3000);
+    const stoppedRoutine = await browser.wait((m) => m.type === 'routine' && m.macro && m.macro.running === false, '宏停止后 routine', 3000);
+    await sleep(250);
+    check('宏等待阶段可立即停止并复位状态', stopAck.cancelling === true && Boolean(stoppedEvt) && stoppedRoutine.macro.running === false);
+    check('停止宏后剩余 home/back 步骤零下发', !dev1.hasQueued((m) => m.type === 'cmd' && (m.action === 'home' || m.action === 'back')));
+    browser.send({ type: 'deleteMacro', id: stopMacroId });
+    await browser.wait((m) => m.type === 'macros' && m.macros.length === 5 && !m.macros.some((x) => x.name === '可停止宏'), '删除可停止宏');
+
+    // 8c) 宏绑定启动时设备：运行中切换到手机2，剩余步骤不得跨设备续跑
+    browser.send({
+      type: 'saveMacro',
+      macro: { name: '切换保护宏', steps: [{ action: 'setVolume', value: 2, waitMs: 10000 }, { action: 'swipe', dir: 'down', waitMs: 0 }, { action: 'back', waitMs: 0 }] },
+      run: true,
+    });
+    const switchSaved = await browser.wait((m) => m.type === 'macros' && m.macros.some((x) => x.name === '切换保护宏'), '切换保护宏保存广播');
+    const switchMacroId = switchSaved.macros.find((x) => x.name === '切换保护宏').id;
+    const switchStep = await dev1.wait((m) => m.type === 'cmd' && m.action === 'setVolume' && m.value === 2, '切换保护宏第1步');
+    dev1.send({ type: 'ack', id: switchStep.id, ok: true });
+    browser.send({ type: 'selectDevice', id: p2.data.deviceId });
+    const switchStopped = await browser.wait((m) => m.type === 'event' && m.text.includes('宏已停止：切换保护宏'), '切设备取消宏事件', 3000);
+    await sleep(250);
+    check('运行中切换设备会取消原宏', Boolean(switchStopped));
+    check('切换设备后宏剩余步骤在两台手机均零续发',
+      !dev1.hasQueued((m) => m.type === 'cmd' && ((m.action === 'swipe' && m.dir === 'down') || m.action === 'back'))
+      && !dev2.hasQueued((m) => m.type === 'cmd'));
+    browser.send({ type: 'selectDevice', id: p1.data.deviceId });
+    await browser.wait((m) => m.type === 'state' && m.activeDeviceId === p1.data.deviceId, '恢复设备1为当前设备');
+    browser.send({ type: 'deleteMacro', id: switchMacroId });
+    await browser.wait((m) => m.type === 'macros' && m.macros.length === 5 && !m.macros.some((x) => x.name === '切换保护宏'), '删除切换保护宏');
+
     // 9) 自动浏览（1s×2 次）→ 停止
     browser.send({ type: 'runAuto', intervalSec: 1, jitterPct: 0 });
     const aTick1 = await dev1.wait((m) => m.type === 'cmd' && m.action === 'swipe' && m.dir === 'up', '自动浏览第1次', 3000);
@@ -298,6 +340,14 @@ const cleanup = () => {
     const runRes = await runReq;
     const runJ = await runRes.json();
     check('HTTP POST /api/macros/run 可运行宏', runRes.status === 200 && runJ.ok === true && runJ.name === '一键静音');
+
+    const failedMacroReq = fetch(BASE + '/api/macros/run', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'preset-mute' }) });
+    const failedMacroStep = await dev1b.wait((m) => m.type === 'cmd' && m.action === 'setVolume' && m.value === 0, 'HTTP 宏失败步骤', 5000);
+    dev1b.send({ type: 'ack', id: failedMacroStep.id, ok: false, errorCode: 'EXEC_FAILED', detail: '模拟执行失败' });
+    const failedMacroRes = await failedMacroReq;
+    const failedMacroJson = await failedMacroRes.json();
+    check('HTTP 宏失败不再误报成功，返回真实步数', failedMacroRes.status === 200 && failedMacroJson.ok === false
+      && failedMacroJson.okSteps === 0 && failedMacroJson.failedSteps === 1 && failedMacroJson.completedSteps === 1 && failedMacroJson.totalSteps === 1);
 
     // 17) API token 轮换：新 token 生效、旧 token 立即失效（仅隔离测试实例）
     const rotRes = await fetch(BASE + '/api/token/rotate', { method: 'POST', headers: hdr, body: '{}' });

@@ -3,6 +3,18 @@
 All notable changes to PhoneFloat are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is SemVer.
 
+## [Unreleased]
+
+### Added
+
+- **Macro visual editing**: custom macros can be loaded back into the builder, renamed and saved in place; draft steps can move up/down or be deleted before saving.
+- **Macro stop control**: new `stopMacro` browser message, `macroStopAck` response and console stop button. Waiting between steps is interrupted immediately; a step already sent to the phone still settles through its real ACK/timeout path.
+
+### Fixed
+
+- **Macros stay bound to their original device**: each run snapshots its steps and target device. Switching the selected device or disconnecting the target cancels the remaining sequence instead of sending it to another phone; disconnecting an unrelated device does not cancel the run.
+- **Truthful macro HTTP results**: `POST /api/macros/run` now returns the real `ok`, `cancelled`, `okSteps`, `failedSteps`, `completedSteps` and `totalSteps` instead of reporting `{ok:true}` after failed steps.
+
 ## [0.2.5] — 2026-12-24
 
 ### Added

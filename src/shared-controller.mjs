@@ -41,7 +41,6 @@ const MIME = {
   '.webmanifest': 'application/manifest+json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
 };
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CTL_ID_RE = /^ctl_[0-9a-f]{32}$/;
 const REVOCATION_STATUSES = new Set(['PERSISTED', 'PERSISTED_CONFIG_PENDING', 'REVOCATION_PERSIST_FAILED', 'NOT_FOUND']);
@@ -198,7 +197,7 @@ export function createSharedController(options = {}) {
   const wsTickets = new Map(); // ticket -> expiresAt（一次性、短时）
 
   const auto = { running: false, count: 0, intervalMs: 8000, jitterPct: 20, likeEvery: 0, likes: 0, timer: null };
-  let macroRun = { running: false, id: null, name: '', index: 0, total: 0 };
+  let macroRun = idleMacroState();
 
   const commandManager = createCommandManager({
     resolveRoute: (targetDeviceId) => connectionManager.resolveRoute(targetDeviceId),
@@ -218,6 +217,7 @@ export function createSharedController(options = {}) {
     hooks: {
       failClientPending: (client, reason) => commandManager.failClientPending(client, reason),
       stopAuto: (reason) => stopAuto(reason, true),
+      stopMacro: (reason, deviceId) => stopMacro(reason, deviceId),
     },
   });
 
@@ -685,7 +685,16 @@ export function createSharedController(options = {}) {
   function routinePublic() {
     return {
       auto: { running: auto.running, count: auto.count, intervalMs: auto.intervalMs, jitterPct: auto.jitterPct, likeEvery: auto.likeEvery, likes: auto.likes },
-      macro: { running: macroRun.running, id: macroRun.id, name: macroRun.name, index: macroRun.index, total: macroRun.total },
+      macro: {
+        running: macroRun.running,
+        id: macroRun.id,
+        name: macroRun.name,
+        index: macroRun.index,
+        total: macroRun.total,
+        cancelling: Boolean(macroRun.cancelling),
+        targetDeviceId: macroRun.targetDeviceId || null,
+        stopReason: macroRun.stopReason || '',
+      },
     };
   }
 
@@ -785,6 +794,56 @@ export function createSharedController(options = {}) {
     return { id: forcedId, name, builtin: false, steps };
   }
 
+  function idleMacroState() {
+    return {
+      running: false,
+      id: null,
+      name: '',
+      index: 0,
+      total: 0,
+      cancelling: false,
+      targetDeviceId: null,
+      stopReason: '',
+      waitTimer: null,
+      wake: null,
+    };
+  }
+
+  /**
+   * 请求停止当前宏：已发出的当前步骤仍等待真实回执，但后续步骤不再下发；
+   * 等待阶段立即唤醒。设备切换/目标断线也通过同一入口取消，避免跨手机续跑。
+   */
+  function stopMacro(reason = '手动停止', deviceId = null) {
+    const run = macroRun;
+    if (!run.running) return { ok: false, notRunning: true, detail: '当前没有运行中的宏' };
+    if (deviceId && run.targetDeviceId !== deviceId) return { ok: false, skipped: true, detail: '断开的是非目标设备，当前宏不受影响' };
+    if (!run.cancelling) {
+      run.cancelling = true;
+      run.stopReason = String(reason || '停止').slice(0, 40);
+      logEvent(`宏停止请求：${run.name}（${run.stopReason}）`);
+    }
+    if (run.wake) run.wake();
+    broadcastRoutine();
+    return { ok: true, id: run.id, name: run.name, cancelling: true, detail: '已请求停止，后续步骤不再下发' };
+  }
+
+  async function waitMacroDelay(run, waitMs) {
+    if (run.cancelling || waitMs <= 0) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (run.waitTimer) clearTimeout(run.waitTimer);
+        run.waitTimer = null;
+        run.wake = null;
+        resolve();
+      };
+      run.wake = finish;
+      run.waitTimer = setTimeout(finish, waitMs);
+    });
+  }
+
   async function runMacroById(id, client) {
     const config = configStore.data;
     const macro = config.macros.find((x) => x.id === id);
@@ -797,19 +856,38 @@ export function createSharedController(options = {}) {
       return { ok: false, busy: true, detail: '已有宏正在运行，请稍候', okSteps: 0, failedSteps: 0, totalSteps: macro.steps.length, simulated: false };
     }
     if (auto.running) stopAuto('宏开始', true);
-    macroRun = { running: true, id: macro.id, name: macro.name, index: 0, total: macro.steps.length };
+
+    // 固定本次执行快照与目标设备：编辑宏不会改变在途序列，切设备也不会把剩余步骤发给另一台手机。
+    const steps = macro.steps.map((st) => ({ ...st }));
+    const targetDeviceId = connectionManager.lockedDeviceId || connectionManager.activeDeviceId || null;
+    const run = {
+      ...idleMacroState(),
+      running: true,
+      id: macro.id,
+      name: macro.name,
+      total: steps.length,
+      targetDeviceId,
+    };
+    macroRun = run;
     broadcastRoutine();
-    logEvent(`运行宏：${macro.name}（${macro.steps.length} 步）`);
+    logEvent(`运行宏：${macro.name}（${steps.length} 步）`);
     let okSteps = 0;
     let failedSteps = 0;
     let allSimulated = true;
-    for (let i = 0; i < macro.steps.length; i++) {
-      macroRun.index = i;
+
+    for (let i = 0; i < steps.length; i++) {
+      if (run.cancelling) break;
+      run.index = i;
       broadcastRoutine();
-      const st = macro.steps[i];
+      const st = steps[i];
       const payload = { ...st };
       delete payload.waitMs;
-      const r = await executeAction(st.action, payload, 'macro');
+      let r;
+      try {
+        r = await executeAction(st.action, payload, 'macro', undefined, run.targetDeviceId || undefined);
+      } catch (e) {
+        r = { ok: false, detail: '执行异常：' + (e && e.message ? e.message : e), simulated: false };
+      }
       if (!r.ok) {
         failedSteps += 1;
         logEvent(`宏「${macro.name}」第 ${i + 1} 步失败：${r.detail || '未知原因'}`, 'error');
@@ -817,17 +895,36 @@ export function createSharedController(options = {}) {
         okSteps += 1;
       }
       if (!r.simulated) allSimulated = false;
-      if (st.waitMs > 0) await sleep(st.waitMs);
+      if (run.cancelling) break;
+      if (st.waitMs > 0) await waitMacroDelay(run, st.waitMs);
     }
-    macroRun = { running: false, id: null, name: '', index: 0, total: 0 };
+
+    const cancelled = Boolean(run.cancelling);
+    const stopReason = run.stopReason;
+    const completedSteps = okSteps + failedSteps;
+    if (macroRun === run) macroRun = idleMacroState();
     broadcastRoutine();
-    // 保留原有「宏完成」事件文案与宏状态复位行为（兼容旧 UI 与测试），详细成败通过返回值如实汇总
-    logEvent(`宏完成：${macro.name}`);
-    const ok = failedSteps === 0;
-    const detail = ok
-      ? `动作序列「${macro.name}」执行完成（${okSteps}/${macro.steps.length} 步成功）${allSimulated ? '（演示模式模拟结果）' : ''}`
-      : `动作序列「${macro.name}」${okSteps} 步成功、${failedSteps} 步失败（未自动重试）`;
-    return { ok, detail, name: macro.name, okSteps, failedSteps, totalSteps: macro.steps.length, simulated: allSimulated };
+    if (cancelled) logEvent(`宏已停止：${macro.name}（已处理 ${completedSteps}/${steps.length} 步，剩余 ${steps.length - completedSteps} 步未执行）`);
+    else logEvent(`宏完成：${macro.name}`);
+
+    const ok = !cancelled && failedSteps === 0 && completedSteps === steps.length;
+    const detail = cancelled
+      ? `动作序列「${macro.name}」已停止（${stopReason || '手动停止'}）：${okSteps} 步成功、${failedSteps} 步失败，剩余 ${steps.length - completedSteps} 步未执行`
+      : ok
+        ? `动作序列「${macro.name}」执行完成（${okSteps}/${steps.length} 步成功）${allSimulated ? '（演示模式模拟结果）' : ''}`
+        : `动作序列「${macro.name}」${okSteps} 步成功、${failedSteps} 步失败（未自动重试）`;
+    return {
+      ok,
+      cancelled,
+      errorCode: cancelled ? 'CANCELLED' : undefined,
+      detail,
+      name: macro.name,
+      okSteps,
+      failedSteps,
+      completedSteps,
+      totalSteps: steps.length,
+      simulated: allSimulated,
+    };
   }
 
   async function executeMacroSequence(macroId) {
@@ -1009,6 +1106,9 @@ export function createSharedController(options = {}) {
       }
       case 'runAuto': startAuto(msg); return;
       case 'stopAuto': stopAuto('手动停止'); return;
+      case 'stopMacro':
+        client.sendJson({ type: 'macroStopAck', ...stopMacro('手动停止') });
+        break;
       case 'saveMacro': {
         const incoming = msg.macro || {};
         const id = String(incoming.id || '');
@@ -1730,8 +1830,13 @@ export function createSharedController(options = {}) {
           const macro = configStore.data.macros.find((x) => x.id === id);
           if (!macro) { json(res, 404, { ok: false, detail: '宏不存在' }); return; }
           if (macroRun.running) { json(res, 409, { ok: false, detail: '已有宏正在运行' }); return; }
-          await runMacroById(id, null);
-          json(res, 200, { ok: true, id, name: macro.name, steps: (macro.steps || []).length });
+          const result = await runMacroById(id, null);
+          json(res, 200, {
+            ...result,
+            id,
+            name: macro.name,
+            steps: (macro.steps || []).length,
+          });
           return;
         }
 

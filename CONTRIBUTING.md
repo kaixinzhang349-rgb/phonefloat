@@ -21,8 +21,8 @@ Requirements: Node.js >= 18 (22 recommended) and a Chromium-based browser for UI
 
 ```bash
 node server.mjs                 # http://127.0.0.1:5173 (mock backend)
-node tools/device-test.mjs      # server + protocol integration tests (23 checks)
-node tools/ui-v2-test.mjs       # headless Chrome + simulated phone (17 checks)
+node tools/device-test.mjs      # server + protocol integration tests (40 checks)
+node tools/ui-v2-test.mjs       # headless Chrome + simulated phone (22 checks)
 # with server.mjs already running in another terminal:
 node tools/smoke.mjs            # legacy console / PiP / boss-key (18 checks)
 ```

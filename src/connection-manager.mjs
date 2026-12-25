@@ -106,6 +106,7 @@ export function createConnectionManager({
     deviceClients.delete(id);
     if (activeDeviceId === id) activeDeviceId = null; // 保留 lockedDeviceId，不自动切到其它手机
     hooks.stopAuto?.('设备断开');
+    hooks.stopMacro?.('设备断开', id);
     return true;
   }
 
@@ -114,7 +115,10 @@ export function createConnectionManager({
     const changed = activeDeviceId !== id;
     activeDeviceId = id;
     lockedDeviceId = id;
-    if (changed) hooks.stopAuto?.('切换设备');
+    if (changed) {
+      hooks.stopAuto?.('切换设备');
+      hooks.stopMacro?.('切换设备');
+    }
     return true;
   }
 
