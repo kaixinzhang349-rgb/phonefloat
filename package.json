@@ -10,12 +10,16 @@
   "scripts": {
     "start": "node server.mjs",
     "start:adb": "node server.mjs --adb",
-    "test": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/b-guard-test.mjs && node tools/scene-unit-test.mjs && node tools/scene-integration-test.mjs && node tools/scene-ui-test.mjs",
+    "test": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/b-guard-test.mjs && node tools/scene-unit-test.mjs && node tools/scene-integration-test.mjs && node tools/scene-ui-test.mjs && node tools/pairing-broker-test.mjs && node tools/relay-test.mjs && node tools/media-integration-test.mjs && node tools/ap5-integration-test.mjs",
     "test:ui": "node tools/ui-v2-test.mjs",
     "test:guard": "node tools/b-guard-test.mjs",
     "test:scene": "node tools/scene-unit-test.mjs && node tools/scene-integration-test.mjs && node tools/scene-ui-test.mjs",
     "test:smoke": "node tools/smoke.mjs",
-    "test:all": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/b-guard-test.mjs && node tools/scene-unit-test.mjs && node tools/scene-integration-test.mjs && node tools/scene-ui-test.mjs && node tools/smoke.mjs",
+    "test:pairing": "node tools/pairing-broker-test.mjs",
+    "test:relay": "node tools/relay-test.mjs",
+    "test:media": "node tools/media-integration-test.mjs",
+    "test:ap5": "node tools/pairing-broker-test.mjs && node tools/relay-test.mjs && node tools/media-integration-test.mjs && node tools/ap5-integration-test.mjs",
+    "test:all": "node tools/device-test.mjs && node tools/ui-v2-test.mjs && node tools/b-guard-test.mjs && node tools/scene-unit-test.mjs && node tools/scene-integration-test.mjs && node tools/scene-ui-test.mjs && node tools/smoke.mjs && node tools/pairing-broker-test.mjs && node tools/relay-test.mjs && node tools/media-integration-test.mjs && node tools/ap5-integration-test.mjs",
     "sim": "node tools/sim-phone.mjs"
   }
 }
