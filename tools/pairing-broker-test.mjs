@@ -326,14 +326,23 @@ async function main() {
   check('信封可用发起手机临时私钥解密出真实 pfd_ token 且与注册表匹配',
     dec0Res.ok && dec0Res.plain.startsWith('pfd_') && dec0Res.plain.length === 52 && eEnv.deviceRegistry.findByToken(dec0Res.plain)?.id === ec1.deviceId);
 
-  // 篡改/错误密钥/错误 nonce 负例
-  const tamperedCt = { ...ec1.tokenEnvelope, ciphertext: Buffer.from('x' + Buffer.from(ec1.tokenEnvelope.ciphertext, 'base64url').subarray(1)).toString('base64url') };
+  // 篡改/错误密钥/错误 nonce 负例（确定性变异，杜绝随机碰撞把原数据当成“已篡改”的假阴性）：
+  // 原写法用 'x' 覆盖首字节（1/256 概率原首字节恰为 'x'）与末位拼接 'A'（1/64 概率原末位已是 'A'），合计每次约 1.95% 概率未真正篡改；
+  // 改为首字节 XOR 0x01 位翻转 + 末位字符按当前值二选一取反，并在断言中显式要求变异结果与原值不同（变异确定度 100%，断言强度不降反升）。
+  const origCtBytes = Buffer.from(ec1.tokenEnvelope.ciphertext, 'base64url');
+  const flippedCtBytes = Buffer.from(origCtBytes);
+  flippedCtBytes[0] ^= 0x01;
+  const tamperedCt = { ...ec1.tokenEnvelope, ciphertext: flippedCtBytes.toString('base64url') };
+  const altLastChar = phoneNonce[phoneNonce.length - 1] === 'A' ? 'B' : 'A';
+  const wrongNonce = phoneNonce.slice(0, -1) + altLastChar;
   const wrongPhone = newPhoneKey();
   const wrongIkm = deriveEnvelopeKeyBytes({ ephPubKeyB64: ec1.tokenEnvelope.ephPubKey, recipientPrivHex: wrongPhone.getPrivateKey().toString('hex'), pairingId: ep.pairingId, deviceNonce: phoneNonce });
-  check('篡改密文 / 错误手机私钥 / 错误 nonce AAD 解密全部抛错失败（绝不返回部分明文）',
-    !decryptWithKey(tamperedCt, dec0.key, dec0.aad).ok
+  const wrongAad = deriveEnvelopeKeyBytes({ ephPubKeyB64: ec1.tokenEnvelope.ephPubKey, recipientPrivHex: phoneEcdh.getPrivateKey().toString('hex'), pairingId: ep.pairingId, deviceNonce: phoneNonce, nonceOverride: wrongNonce }).aad;
+  check('篡改密文 / 错误手机私钥 / 错误 nonce AAD 解密全部抛错失败（确定性位翻转与变异校验，绝不返回部分明文）',
+    !flippedCtBytes.equals(origCtBytes) && tamperedCt.ciphertext !== ec1.tokenEnvelope.ciphertext && wrongNonce !== phoneNonce
+    && !decryptWithKey(tamperedCt, dec0.key, dec0.aad).ok
     && !decryptWithKey(ec1.tokenEnvelope, wrongIkm.key, wrongIkm.aad).ok
-    && !decryptWithKey(ec1.tokenEnvelope, dec0.key, deriveEnvelopeKeyBytes({ ephPubKeyB64: ec1.tokenEnvelope.ephPubKey, recipientPrivHex: phoneEcdh.getPrivateKey().toString('hex'), pairingId: ep.pairingId, deviceNonce: phoneNonce, nonceOverride: phoneNonce.slice(0, -1) + 'A' }).aad).ok);
+    && !decryptWithKey(ec1.tokenEnvelope, dec0.key, wrongAad).ok);
 
   // 30s 内最多 2 次重取（连同首次共 3 次成功），同密文 reusedEnvelope:true
   envClock += 5000;
