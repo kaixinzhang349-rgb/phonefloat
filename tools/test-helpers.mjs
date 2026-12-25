@@ -430,32 +430,49 @@ export async function launchChromePage(pageUrl, { width = 1440, height = 1080 } 
   if (!chromePath) throw new Error('未找到 Chrome / Edge，可设置 CHROME_PATH');
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chrome-'));
 
+  // Linux CI（如 Ubuntu 24.04 限制非特权 user namespace / AppArmor 及默认 64MB /dev/shm）需禁用沙箱与 shm 才能稳定启动；
+  // Windows/macOS 保持默认沙箱不变。仅作用于本测试拉起的临时 headless 实例（只访问 127.0.0.1 随机端口）。
+  const platformFlags = process.platform !== 'win32'
+    ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    : [];
+
   const child = spawn(chromePath, [
     '--headless=new',
     '--disable-gpu',
     '--hide-scrollbars',
     '--no-first-run',
     '--no-default-browser-check',
+    ...platformFlags,
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     `--window-size=${width},${height}`,
     pageUrl,
-  ], { stdio: 'ignore' });
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
   let childExited = false;
-  child.on('exit', () => { childExited = true; });
+  let childExitInfo = null;
+  let stderrTail = '';
+  if (child.stderr) {
+    child.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-4096); });
+  }
+  child.on('exit', (code, signal) => { childExited = true; childExitInfo = { code, signal }; });
 
   let dbgPort = null;
   const portFile = path.join(profileDir, 'DevToolsActivePort');
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 150; i++) {
     try {
       const txt = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0];
       const p = Number(txt);
       if (Number.isInteger(p) && p > 0) { dbgPort = p; break; }
     } catch { /* file not ready */ }
+    if (childExited) break;
     await sleep(100);
   }
-  if (!dbgPort) throw new Error('Chrome DevToolsActivePort 未生成');
+  if (!dbgPort) {
+    if (!childExited) { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
+    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); } catch { /* ignore */ }
+    throw new Error(`Chrome DevToolsActivePort 未生成 (exited=${childExited}, exit=${JSON.stringify(childExitInfo)})\nChrome stderr tail:\n${stderrTail.trim()}`);
+  }
 
   const expectedOrigin = new URL(pageUrl).origin;
   let target = null;
