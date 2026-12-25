@@ -12,3 +12,5 @@ captures/
 *.aab
 *.keystore
 *.jks
+# 例外：仓库内公开的 CI 测试签名（非私钥、非正式签名），用于保证跨 Release 证书一致可覆盖安装
+!ci/debug.keystore
