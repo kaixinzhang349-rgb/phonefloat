@@ -30,7 +30,7 @@ const sliceBetween = (src, startMarker, endMarker) => {
 };
 
 // 1. 纯逻辑类零 android.*/org.json 依赖（真实可跑本地 JVM 单测）
-for (const f of ['BrokerPairCrypto.kt', 'BrokerPairPayload.kt', 'RelayAuthSession.kt', 'UpdateCheckerCore.kt']) {
+for (const f of ['BrokerPairCrypto.kt', 'BrokerPairPayload.kt', 'RelayAuthSession.kt', 'UpdateCheckerCore.kt', 'LanSecurityPolicy.kt', 'ShareLinkPairParser.kt']) {
   const raw = readKt(f);
   check(`${f} 纯逻辑源码零 import android.* / org.json`, !/import\s+android\./.test(raw) && !/import\s+org\.json/.test(raw));
 }
@@ -98,18 +98,36 @@ for (const f of ['BrokerPairCrypto.kt', 'BrokerPairPayload.kt', 'RelayAuthSessio
 // 5. F10 MainActivity 接线静态契约
 {
   const m = stripComments(readKt('MainActivity.kt'));
-  const applySlice = sliceBetween(m, 'private fun applyPairPayload(', 'private fun showPairConfirmDialog');
+  const applySlice = sliceBetween(m, 'private fun applyPairPayload(', 'private fun pasteFromClipboardAndPair(');
+  const shareTextSlice = sliceBetween(m, 'private fun applyShareTextInput(', 'private fun applyLegacyPairPayload(');
+  const pasteSlice = sliceBetween(m, 'private fun pasteFromClipboardAndPair(', 'private fun applyShareTextInput(');
+  const manualPairSlice = sliceBetween(m, 'private fun onManualPairClicked(', 'private fun lanSecurityNoticeForServer(');
   const startPairSlice = sliceBetween(m, 'private fun startPair()', 'private fun startConnectionService()');
   const brokerSlice = sliceBetween(m, 'private fun startBrokerPair()', 'override fun onDestroy()');
   const handleIntentSlice = sliceBetween(m, 'private fun handlePairIntent(', 'private fun clearPendingBrokerMemory()');
   const accSlice = sliceBetween(m, 'private fun isAccessibilityEnabled()', 'private fun startPair()');
 
-  check('F10 applyPairPayload 调 BrokerPairPayloadParser.parse(queryMap, nowMs, true) 三分流，Broker 清 codeEt 并弹 showBrokerPairConfirmDialog',
-    applySlice.includes('BrokerPairPayloadParser.parse(queryMap, nowMs, true)')
+  check('F10 applyPairPayload 调带显式私网开关 parse(queryMap, nowMs, true, true) 三分流，共用函数保证清 codeEt 并弹确认框',
+    applySlice.includes('BrokerPairPayloadParser.parse(queryMap, nowMs, true, true)')
     && applySlice.includes('PairPayload.Legacy') && applySlice.includes('PairPayload.Broker') && applySlice.includes('PairPayload.Rejected')
-    && applySlice.includes('codeEt.setText("")') && applySlice.includes('showBrokerPairConfirmDialog(pending)'));
-  check('F10 startPair 统一走 isAllowedPairServerUrl(base, true) 校验，仍保留 6 位码与 showPairConfirmDialog',
-    startPairSlice.includes('BrokerPairPayloadParser.isAllowedPairServerUrl(base, true)') && m.includes('showPairConfirmDialog('));
+    && m.includes('applyLegacyPairPayload') && m.includes('applyBrokerPairPayload')
+    && m.includes('codeEt.setText("")') && m.includes('showBrokerPairConfirmDialog(pending)'));
+  check('F10 startPair 走用户批准的 LanSecurityPolicy 私网白名单校验，仍保留 6 位码与确认弹窗',
+    startPairSlice.includes('LanSecurityPolicy.isAllowedPairServerUrl(base, allowPrivateLanHttp = true, releaseBuild = true)')
+    && m.includes('showPairConfirmDialog(') && m.includes('lanSecurityNoticeForServer('));
+  check('新手粘贴配对安全：仅在用户点击回调里读一次剪贴板（无后台偷读）、只弹确认框绝不直接配对落 prefs',
+    pasteSlice.includes('primaryClip') && shareTextSlice.includes('ShareLinkPairParser.parseText(text, nowMs, allowPrivateLanHttp = true)')
+    && !shareTextSlice.includes('prefs.edit()') && !shareTextSlice.includes('startPair()') && !shareTextSlice.includes('startConnectionService()')
+    && shareTextSlice.includes('applyLegacyPairPayload') && shareTextSlice.includes('applyBrokerPairPayload')
+    && manualPairSlice.includes('LanSecurityPolicy.isPrivateLanHttpUrl(base)') && manualPairSlice.includes('showPairConfirmDialog(base)'));
+  {
+    const lanSrc = readKt('LanSecurityPolicy.kt');
+    const svcSrc = stripComments(readKt('PhoneConnectionService.kt'));
+    check('私网 HTTP 受控放开边界：仅 RFC1918 三段范围且禁前导零，connectDirect 仍硬拒公网/非私网 http 明文',
+      lanSrc.includes('nums[0] == 10') && lanSrc.includes('nums[1] in 16..31') && lanSrc.includes('nums[1] == 168')
+      && lanSrc.includes("p.length > 1 && p[0] == '0'")
+      && svcSrc.includes('scheme == "http" && !isLoopbackHost(host) && !LanSecurityPolicy.isPrivateLanIpv4(host)'));
+  }
   const decIdx = brokerSlice.indexOf('decryptTokenEnvelope(');
   const prefIdx = brokerSlice.indexOf('prefs.edit()');
   const zeroIdx = brokerSlice.indexOf('p.deviceNonce = ""', prefIdx);

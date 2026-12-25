@@ -75,7 +75,14 @@ object BrokerPairPayloadParser {
         return sb.toString()
     }
 
-    fun parse(query: Map<String, String?>, nowMs: Long, releaseBuild: Boolean = true): PairPayload {
+    fun parse(query: Map<String, String?>, nowMs: Long, releaseBuild: Boolean = true): PairPayload =
+        parse(query, nowMs, releaseBuild, allowPrivateLanHttp = false)
+
+    /**
+     * 显式局域网 HTTP 策略重载：allowPrivateLanHttp=true 时允许 RFC1918 私网 IPv4 字面量 http://（用户 2026-12-25 批准），
+     * 公网 IP 与域名 http:// 仍由 LanSecurityPolicy 硬拒；其余长度/窗口/白名单规则完全不变。
+     */
+    fun parse(query: Map<String, String?>, nowMs: Long, releaseBuild: Boolean, allowPrivateLanHttp: Boolean): PairPayload {
         val v = query["v"]
         if (v == null || v.isEmpty()) {
             // V1 Legacy 分支：不混入 V2 参数
@@ -84,8 +91,8 @@ object BrokerPairPayloadParser {
             }
             val server = query["server"] ?: ""
             val code = query["code"] ?: ""
-            if (server.isEmpty() || !isAllowedPairServerUrl(server, releaseBuild)) {
-                return PairPayload.Rejected("服务器地址不安全或格式不合法（仅允许 HTTPS 或回环 HTTP）")
+            if (server.isEmpty() || !LanSecurityPolicy.isAllowedPairServerUrl(server, allowPrivateLanHttp, releaseBuild)) {
+                return PairPayload.Rejected("服务器地址不安全或格式不合法（需 HTTPS、回环 HTTP 或允许的局域网私网 IP）")
             }
             if (!LEGACY_CODE_RE.matches(code)) {
                 return PairPayload.Rejected("配对码必须为 6 位数字")
@@ -107,8 +114,8 @@ object BrokerPairPayloadParser {
         val secret = query["secret"] ?: return PairPayload.Rejected("缺少 secret")
         val expStr = query["exp"] ?: return PairPayload.Rejected("缺少 exp")
 
-        if (!isAllowedPairServerUrl(server, releaseBuild)) {
-            return PairPayload.Rejected("server 地址不安全或超长（仅允许 HTTPS 或回环 HTTP，且 ≤200 字符）")
+        if (!LanSecurityPolicy.isAllowedPairServerUrl(server, allowPrivateLanHttp, releaseBuild)) {
+            return PairPayload.Rejected("server 地址不安全或超长（需 HTTPS、回环/允许的局域网私网 IP，且 ≤200 字符）")
         }
         if (!PAIRING_ID_RE.matches(pairingId) || pairingId.length != 35) {
             return PairPayload.Rejected("pairingId 格式不合法（须 35 字符 pp_+32hex）")

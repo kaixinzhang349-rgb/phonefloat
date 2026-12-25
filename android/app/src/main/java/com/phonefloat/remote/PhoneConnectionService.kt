@@ -191,10 +191,10 @@ class PhoneConnectionService : Service() {
             postNotification("服务器地址格式不合法，请重新配对")
             return
         }
-        if (scheme == "http" && !isLoopbackHost(host)) {
-            // 非回环拒绝 http/ws 明文发送长期 token
-            postNotification("非回环直连必须使用 HTTPS/WSS，已拒绝明文发送 token")
-            scheduleDirectReconnect("非回环明文直连被拒", fixedDelayMs = 60_000L)
+        if (scheme == "http" && !isLoopbackHost(host) && !LanSecurityPolicy.isPrivateLanIpv4(host)) {
+            // 公网 IP 与域名等非回环非私网字面量拒绝 http/ws 明文发送长期 token；仅回环或 RFC1918 私网 IP 允许局域网直连
+            postNotification("公网/非私网地址必须使用 HTTPS/WSS，已拒绝明文发送 token（局域网 HTTP 仅限私网 IP）")
+            scheduleDirectReconnect("非回环非私网明文直连被拒", fixedDelayMs = 60_000L)
             return
         }
         val wsBase = base.replaceFirst("http://", "ws://").replaceFirst("https://", "wss://")

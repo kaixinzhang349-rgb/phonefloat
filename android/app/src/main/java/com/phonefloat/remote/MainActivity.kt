@@ -4,7 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -39,6 +41,7 @@ import java.util.concurrent.TimeUnit
  */
 class MainActivity : Activity() {
 
+    private lateinit var shareLinkEt: EditText
     private lateinit var serverEt: EditText
     private lateinit var codeEt: EditText
     private lateinit var nameEt: EditText
@@ -100,7 +103,13 @@ class MainActivity : Activity() {
         root.addView(label("PhoneFloat 手机端", 22f, "#111827"))
         root.addView(label("让电脑网页 / 浮窗经互联网操控这台手机：上滑、下滑、暂停/继续、返回、主页、音量。无需 USB、无需与电脑同一网络。", 13f, "#6B7280"))
 
-        root.addView(label("服务器地址（公网入口，如 https://your-domain.example）", 12f, "#6B7280", top = 18))
+        root.addView(label("新手推荐：粘贴对方发来的「配对链接」或「整段分享文字」，一键识别自动填好", 13f, "#0F766E", top = 16))
+        shareLinkEt = input("粘贴配对链接或微信/豆包/WorkBuddy 里复制的整段配置文字", "")
+        root.addView(shareLinkEt)
+        root.addView(actionButton("从剪贴板粘贴并一键配对", true, 10) { pasteFromClipboardAndPair() })
+        root.addView(actionButton("识别上方已粘贴的内容", false, 8) { applyShareTextInput(shareLinkEt.text.toString()) })
+
+        root.addView(label("手动配置：服务器地址（HTTPS，或局域网私网 IP 如 http://192.168.x.x:端口）", 12f, "#6B7280", top = 18))
         serverEt = input("http://127.0.0.1:5173", prefs.getString("serverUrl", "") ?: "").also {
             it.inputType = InputType.TYPE_TEXT_VARIATION_URI
         }
@@ -117,7 +126,7 @@ class MainActivity : Activity() {
         nameEt = input("我的手机", prefs.getString("deviceName", Build.MODEL) ?: Build.MODEL)
         root.addView(nameEt)
 
-        root.addView(actionButton("配对并连接", true, 18) { startPair() })
+        root.addView(actionButton("配对并连接", true, 18) { onManualPairClicked() })
         root.addView(actionButton("扫码配对（扫电脑上的二维码）", false, 10) {
             startActivityForResult(Intent(this, ScanActivity::class.java), 21)
         })
@@ -401,33 +410,95 @@ class MainActivity : Activity() {
             queryMap[name] = values.firstOrNull()
         }
         val nowMs = System.currentTimeMillis()
-        when (val payload = BrokerPairPayloadParser.parse(queryMap, nowMs, true)) {
-            is PairPayload.Legacy -> {
-                serverEt.setText(payload.server)
-                codeEt.setText(payload.code)
-                showPairConfirmDialog(payload.server)
-            }
-            is PairPayload.Broker -> {
-                clearPendingBrokerMemory()
-                val nonce = BrokerPairCrypto.generateDeviceNonce() // 32B base64url = 43 字符，绝不 trim/截断
-                val pending = PendingBrokerPair(
-                    server = payload.server,
-                    pairingId = payload.pairingId,
-                    secret = payload.secret,
-                    expiresAt = payload.expiresAt,
-                    deviceNonce = nonce,
-                    keyPair = BrokerPairCrypto.generateEphemeralKeyPair(),
-                    createdAtMs = nowMs
-                )
-                pendingBrokerPair = pending
-                serverEt.setText(payload.server)
-                codeEt.setText("")
-                showBrokerPairConfirmDialog(pending)
-            }
+        when (val payload = BrokerPairPayloadParser.parse(queryMap, nowMs, true, true)) {
+            is PairPayload.Legacy -> applyLegacyPairPayload(payload.server, payload.code)
+            is PairPayload.Broker -> applyBrokerPairPayload(payload, nowMs)
             is PairPayload.Rejected -> {
                 clearPendingBrokerMemory()
                 toast("二维码内容不对：${payload.reason}")
             }
+        }
+    }
+
+    /** 仅在用户主动点击按钮时读取系统剪贴板（隐私合规，不后台偷读剪贴板），读取后立即进入识别与确认弹窗。 */
+    private fun pasteFromClipboardAndPair() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = cm?.primaryClip
+        if (clip == null || clip.itemCount == 0) {
+            toast("剪贴板是空的：请先在电脑端点「一键复制分享文案」，再到微信/聊天里复制该文字")
+            return
+        }
+        val text = clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        if (text.isBlank()) {
+            toast("剪贴板里不是文字内容，请复制包含配对链接的文字")
+            return
+        }
+        shareLinkEt.setText(text)
+        applyShareTextInput(text)
+    }
+
+    /** 解析粘贴的链接或整段分享文字；解析成功绝不直接连接，统一弹确认框由用户拍板。 */
+    private fun applyShareTextInput(text: String) {
+        val nowMs = System.currentTimeMillis()
+        when (val payload = ShareLinkPairParser.parseText(text, nowMs, allowPrivateLanHttp = true)) {
+            is PairPayload.Legacy -> {
+                shareLinkEt.setText(text)
+                applyLegacyPairPayload(payload.server, payload.code)
+            }
+            is PairPayload.Broker -> {
+                shareLinkEt.setText(text)
+                applyBrokerPairPayload(payload, nowMs)
+            }
+            is PairPayload.Rejected -> {
+                clearPendingBrokerMemory()
+                statusTv.text = "未应用配置：" + payload.reason
+                statusTv.setTextColor(Color.parseColor("#B91C1C"))
+                toast("没认出可用的配对参数：" + payload.reason)
+            }
+        }
+    }
+
+    private fun applyLegacyPairPayload(server: String, code: String) {
+        clearPendingBrokerMemory()
+        serverEt.setText(server)
+        codeEt.setText(code)
+        showPairConfirmDialog(server)
+    }
+
+    private fun applyBrokerPairPayload(payload: PairPayload.Broker, nowMs: Long) {
+        clearPendingBrokerMemory()
+        val nonce = BrokerPairCrypto.generateDeviceNonce() // 32B base64url = 43 字符，绝不 trim/截断
+        val pending = PendingBrokerPair(
+            server = payload.server,
+            pairingId = payload.pairingId,
+            secret = payload.secret,
+            expiresAt = payload.expiresAt,
+            deviceNonce = nonce,
+            keyPair = BrokerPairCrypto.generateEphemeralKeyPair(),
+            createdAtMs = nowMs
+        )
+        pendingBrokerPair = pending
+        serverEt.setText(payload.server)
+        codeEt.setText("")
+        showBrokerPairConfirmDialog(pending)
+    }
+
+    /** 手动点「配对并连接」：局域网私网明文 HTTP 也必须先过风险确认弹窗，HTTPS/回环沿用原流程。 */
+    private fun onManualPairClicked() {
+        val base = serverEt.text.toString().trim().trimEnd('/')
+        if (LanSecurityPolicy.isPrivateLanHttpUrl(base)) {
+            showPairConfirmDialog(base)
+        } else {
+            startPair()
+        }
+    }
+
+    private fun lanSecurityNoticeForServer(server: String): String {
+        val trimmed = server.trimEnd('/')
+        return if (LanSecurityPolicy.isPrivateLanHttpUrl(trimmed)) {
+            "\n\n⚠️ 局域网明文风险提示：当前地址为 http 私网明文（仅限 192.168.x.x / 10.x.x.x / 172.16-31.x.x 等内网 IP）。若使用 6 位码配对，令牌在同一 Wi-Fi 内未加密传输；请确认这是自家或可信办公网络，公共 Wi-Fi 请勿连接！"
+        } else {
+            ""
         }
     }
 
@@ -440,6 +511,7 @@ class MainActivity : Activity() {
             .append(server)
             .append("\n\n设备名称：").append(name)
             .append("\n\n只有确认服务器地址来源可信时才点「确认配对并连接」。未经授权的设备不能控制本手机。")
+        sb.append(lanSecurityNoticeForServer(server))
         if (oldServer.isNotEmpty() && oldServer != server) {
             sb.append("\n\n⚠️ 改绑警告：本机当前已绑定到另一台服务器（").append(oldServer)
                 .append("）。继续操作会覆盖现有绑定！若该二维码或链接来源不明，请点「取消」。")
@@ -471,6 +543,7 @@ class MainActivity : Activity() {
             .append("\n配对编号：").append(pending.pairingId)
             .append("\n剩余有效期：").append(leftSec).append(" 秒")
             .append("\n\n确认后，服务端将用本机临时公钥加密设备令牌下发；明文 token 不会出现在二维码或网络响应正文中。只有确认服务器可信时才继续。")
+        sb.append(lanSecurityNoticeForServer(pending.server))
         if (oldServer.isNotEmpty() && oldServer != pending.server) {
             sb.append("\n\n⚠️ 改绑警告：本机当前已绑定到另一台服务器（").append(oldServer)
                 .append("）。确认成功后将替换现有绑定！若来源不明请点「取消」，取消不会改动原有绑定。")
@@ -715,9 +788,9 @@ class MainActivity : Activity() {
         val base = serverEt.text.toString().trim().trimEnd('/')
         val code = codeEt.text.toString().trim()
         val name = nameEt.text.toString().trim().ifEmpty { Build.MODEL ?: "我的手机" }
-        // F10 ④：统一走 BrokerPairPayloadParser.isAllowedPairServerUrl（非回环 HTTP 一律拒，回环允许）
-        if (!BrokerPairPayloadParser.isAllowedPairServerUrl(base, true)) {
-            toast("服务器地址需为 HTTPS，或回环（127.0.0.1/localhost/[::1]）HTTP，且不含 userinfo/#")
+        // 用户批准的局域网策略：HTTPS + 回环 HTTP + RFC1918 私网 IPv4 字面量 HTTP（公网 IP/域名明文仍拒），私网明文必经弹窗确认
+        if (!LanSecurityPolicy.isAllowedPairServerUrl(base, allowPrivateLanHttp = true, releaseBuild = true)) {
+            toast("服务器地址需为 HTTPS，或回环/局域网私网 IP（如 192.168.x.x）HTTP，且不含账号密码或 #")
             return
         }
         if (code.length != 6) {
