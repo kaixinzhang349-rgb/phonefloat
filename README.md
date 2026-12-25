@@ -6,6 +6,40 @@
 
 **English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths, protocols and the U2 scene layer are tested with isolated automated suites (`npm run test:all`, 204 assertions in the isolated dev workspace); the Android client compiles with an isolated JDK 17 / AGP 8.5.2 / SDK 34 toolchain (`assembleDebug`) and passes pure-JVM unit tests (`DedupeCoreTest`, 11/11), but has **not** been installed on or device-tested against a real phone in this isolated workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
+## GitHub 仓库、APP 检查更新与一键发版（v0.2.3+ / AP-6a）
+
+- **公开仓库**：<https://github.com/kaixinzhang349-rgb/phonefloat>（含完整分模块提交历史、`.github/workflows/ci.yml` 与 `.github/workflows/release-apk.yml`）。
+- **APP 内置 GitHub 更新功能**（首页「GitHub 版本更新」区块）：
+  - 默认更新仓库为 `kaixinzhang349-rgb/phonefloat`，也可改成任意**公开** GitHub 仓库（`owner/repo` 或 `https://github.com/owner/repo(.git)`；非 `github.com` 域名、userinfo、query、多余路径一律拒绝）。
+  - 支持「启动 App 时自动检查更新」（默认开启，离线/无 Release 时只静默更新状态文本不弹窗）、「包含预发布版本（prerelease）」（默认关闭）与手动「检查更新」/「打开 GitHub 发布页」。
+  - 从 GitHub `/releases` API 拉取并按 **SemVer** 比较最高版本（过滤 draft；非预发布模式过滤 prerelease），弹窗展示更新日志；发现新版本可调起**系统 `DownloadManager`** 下载 `.apk` 到系统 `Download` 目录（下载链接仅允许 GitHub 官方域名且路径以 `.apk` 结尾），下载完成后由用户在通知栏**手动确认安装**（Android 安全限制，APP 不静默安装自身）。
+  - 更新配置单独存于 `SharedPreferences("pf_update")`（键 `githubRepo`/`autoCheck`/`allowPrerelease`），**绝不改动配对存储 `"pf"` 的 4 个键**；`AndroidManifest.xml` 未新增任何权限或组件（不用 FileProvider）。
+
+### 如何发布一个新版本给所有 APP 用户更新
+
+1. 在 GitHub 仓库按 `git tag v0.2.3` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.3`）：
+
+   ```bash
+   git tag v0.2.3
+   git push origin v0.2.3
+   ```
+
+2. `release-apk.yml` 会自动：对齐 CI 内构建的 `versionName` 为标签版本（并计算单调递增 `versionCode`，避免安装后误判仍在旧版）→ 跑全部 Android JVM 单元测试（测试不过不发版）→ 构建 APK → 创建 GitHub Release、上传 `phonefloat-<tag>.apk` 并自动生成更新日志。
+3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现 `v0.2.3`，查看更新日志并一键下载安装。
+4. 标签名带 `-` 后缀（如 `v0.3.0-beta.1`）时工作流会自动将其发布为 GitHub **prerelease**，默认关闭预发布的用户不会被打扰。
+5. **签名与覆盖安装说明**：当前自动工作流产物为 **debug 签名** APK（便于零密钥自动发版与内测）。若后续改为自有正式签名 APK，**更换签名证书的首次升级需要用户先卸载旧包再安装新包**（Android 不允许跨签名覆盖安装）；签名密钥请使用 GitHub 加密 Secrets 管理，不要提交进仓库。
+
+### 新版安全配对（AP-6a）环境开关与公网放行白名单
+
+- 全部新开关默认关闭（与 AP-5 行为一致）：`PAIR_BROKER_HTTP`（默认 `false`）、`RELAY_ENABLED`（默认 `false`）。开启后 `controllerId` 为 36 字符 `ctl_...` 并落盘持久化。
+- 地址分离（无回退）：
+  - `RELAY_LOCAL_URL`：**只给电脑侧 `relay-client` 出站隧道**用（如 `ws://127.0.0.1:.../relay`），绝不下发给手机。
+  - `RELAY_PUBLIC_URL`：**手机端 R1 唯一 `relayUrl` 来源**（如 `wss://relay.example.com/relay`；非回环必须 `wss://`，路径 `/relay`、无 query/hash/userinfo）。未配置或非法时 R1 返回 `503 RELAY_NOT_CONFIGURED` 且 **0 签票**；手机端绝不从 `serverUrl` 推导 Relay 地址。
+  - `INTERNAL_BROKER_SECRET`：可选 ≥32 字符随机串，仅用于同机跨进程内部验票 RPC（`127.0.0.1` 随机端口），**不打印日志、不写入 config**；跨公网 VPS Relay 到家庭 NAT 后 Broker 的在线验票未实现，明确标 `BLOCKED-B`（受 AP-6c 冻结）。
+- 网页二维码默认仍为旧 `legacy` 6 位码（96 个旧 DOM ID 全保留）；在「设备」页把「二维码模式」切到 **V2 安全配对** 后，用 `x-api-token` 调管理端 B1 生成一次性 V2 URI（secret 只存页面闭包内存，不进 `localStorage`、不进 `S.pairCode`、不广播），手机扫后弹确认框，begin → confirm → ECDH(P-256)+HKDF-SHA256(35B info)+AES-256-GCM 解出 `pfd_` token。
+- **公网反代白名单铁律（切勿放宽）**：即使启用 V2，公网也只允许手机端必需的 `POST /api/pair`、`/device`（以及按需的 `POST /api/pair/broker/begin`、`POST /api/pair/broker/confirm`、`POST /api/relay-ticket`）。**严禁**把管理端 `B1 /api/pair/broker/create`、`B2 /api/pair/broker/inspect`、`x-api-token` 或网页 `/`、`/ws` 暴露到公网；非回环 P1/P2/R1 强制要求 HTTPS/WSS（`HTTPS_REQUIRED`）。
+- 撤销与 WAL 安全闭环：`revocations.jsonl` 只存 token 哈希并 fsync，启动时**在监听任何端口前同步恢复**，损坏行/半行写入宁可拒绝启动也不让已撤销设备复活；写盘失败进入 `securityDegraded`（暂停新配对、不中断既有正常设备指令并周期自动重试）。
+
 ## 和其他项目的关系（不是什么“新发明”，是一套取舍）
 
 | 项目 | 形态 | PhoneFloat 的差异 |

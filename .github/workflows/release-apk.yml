@@ -1,0 +1,118 @@
+name: release-apk
+
+# 发版触发方式：
+#   1) 推送 v* 标签：git tag v0.2.3 && git push origin v0.2.3
+#   2) GitHub 网页 Actions → release-apk → Run workflow，输入已存在的提交/标签（可填新 tag，工作流会指向当前提交创建）
+# 产物：GitHub Release（附 phonefloat-<tag>.apk 安装包与自动生成的更新日志）。
+# 说明：为保持源码 build.gradle.kts 简洁，本工作流在 CI 内临时将 APK versionName 对齐为标签版本，
+#       并按 SemVer 计算单调递增 versionCode（避免安装后 APP 内检查更新把已装版本误判为旧版而重复提示）。
+#       自动构建产物为 debug 签名 APK（便于零密钥自动发布与内测覆盖安装）；正式商业分发请配置固定发布签名。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release 标签（如 v0.2.3 或 v0.3.0-beta.1）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: JVM tests, assemble APK and publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout full history for release notes
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release tag
+        id: rel
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+          else
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          TAG="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::标签格式须为 vX.Y.Z（可带 -预发布后缀），当前收到：$TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$TAG, version=$VERSION"
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Configure local SDK path and pin APK version to tag
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error::Runner 未提供 ANDROID_HOME 环境变量"
+            exit 1
+          fi
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          ver = "${{ steps.rel.outputs.version }}"
+          core = ver.split('-', 1)[0].split('.')
+          mj, mn, pt = int(core[0]), int(core[1]), int(core[2])
+          vc = mj * 1_000_000 + mn * 10_000 + pt
+          if vc > 2_100_000_000:
+              raise SystemExit("versionCode exceeds Android signed 32-bit limit")
+          p = Path("app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+          s, n1 = re.subn(r'versionCode\s*=\s*\d+', f'versionCode = {vc}', s, count=1)
+          s, n2 = re.subn(r'versionName\s*=\s*"[^"]+"', f'versionName = "{ver}"', s, count=1)
+          if n1 != 1 or n2 != 1:
+              raise SystemExit(f"versionCode/versionName patch failed: {n1}, {n2}")
+          p.write_text(s, encoding="utf-8")
+          print(f"CI build versionName={ver}, versionCode={vc}")
+          PY
+
+      - name: Run Android JVM unit tests and assemble APK
+        working-directory: android
+        run: gradle --no-daemon --console=plain testDebugUnitTest assembleDebug
+
+      - name: Publish GitHub Release with APK asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rel.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/phonefloat-${TAG}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading APK with --clobber."
+            gh release upload "$TAG" "dist/phonefloat-${TAG}.apk" --clobber
+          else
+            ARGS=(--title "$TAG" --target "${{ github.sha }}" --generate-notes)
+            if [[ "$TAG" == *-* ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "dist/phonefloat-${TAG}.apk" "${ARGS[@]}"
+          fi
