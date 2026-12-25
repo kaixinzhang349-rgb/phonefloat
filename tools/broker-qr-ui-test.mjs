@@ -70,12 +70,15 @@ const srv = await startIsolatedServer({
 const BASE = srv.base;
 
 let chromeHandle = null;
+const extraChromeHandles = [];
 let exiting = false;
 function cleanup(code) {
   if (exiting) return;
   exiting = true;
-  const p = chromeHandle ? chromeHandle.close() : Promise.resolve();
-  p.catch(() => {}).then(() => srv.stop()).catch(() => {}).finally(() => process.exit(code));
+  const jobs = [];
+  if (chromeHandle) jobs.push(chromeHandle.close().catch(() => {}));
+  for (const h of extraChromeHandles) jobs.push(h.close().catch(() => {}));
+  Promise.all(jobs).then(() => srv.stop()).catch(() => {}).finally(() => process.exit(code));
 }
 setTimeout(() => { console.error('测试总超时'); cleanup(1); }, TOTAL_MS).unref();
 
@@ -420,7 +423,149 @@ async function main() {
   const auditText = fs.existsSync(path.join(srv.dataDir, 'audit.jsonl')) ? fs.readFileSync(path.join(srv.dataDir, 'audit.jsonl'), 'utf8') : '';
   check('F08 服务端落盘脱敏：config.json 与 audit.jsonl 均不含网页 broker 配对 secret', !cfgText.includes(sec3) && !auditText.includes(sec3) && !cfgText.includes(sec2) && !auditText.includes(sec2));
 
-  check('浏览器控制台零报错与未捕获异常', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '));
+  // ================= 新手「一键分享 / 丢链接 / AI 助手配置」模块测试 =================
+
+  // SHARE-1：分享卡片存在且默认选中非回环地址（有非回环候选时绝不默认选 127.0.0.1）
+  const shareInit = await pageEval(`(async () => {
+    await new Promise((r) => setTimeout(r, 200));
+    const sel = document.querySelector('#shareServerSelect');
+    const opts = sel ? Array.from(sel.options).map((o) => o.value) : [];
+    const val = sel ? sel.value : '';
+    return {
+      cardExists: !!document.querySelector('#shareConfigCard'),
+      optCount: opts.length,
+      val,
+      hasLoopbackVal: /^https?:\\/\\/(127\\.0\\.0\\.1|localhost)/i.test(val),
+      nonLoopbackOpts: opts.filter((u) => !/^https?:\\/\\/(127\\.0\\.0\\.1|localhost)/i.test(u)),
+      summaryText: (document.querySelector('#shareSummaryText') || {}).textContent || '',
+    };
+  })()`);
+  check('一键分享卡片存在：有可用非回环候选时默认选中非回环地址（不再默认塞 127.0.0.1 给手机）',
+    shareInit.cardExists && shareInit.optCount >= 1 && (shareInit.nonLoopbackOpts.length === 0 || !shareInit.hasLoopbackVal) && shareInit.summaryText.includes('服务器：'),
+    `value=${shareInit.val} opts=${shareInit.optCount}`);
+
+  // SHARE-2：传统 6 位码模式复制链接与 AI 文案（真实剪贴板写入包装捕获）
+  const apiTokenOnDisk = JSON.parse(fs.readFileSync(path.join(srv.dataDir, 'config.json'), 'utf8')).apiToken || '';
+  const shareLegacyCopy = await pageEval(`(async () => {
+    window.__copied = [];
+    const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+    window.__origClipWrite = origWrite;
+    navigator.clipboard.writeText = (t) => { window.__copied.push(String(t)); return Promise.resolve(); };
+    document.querySelector('#btnShareCopyLink').click();
+    document.querySelector('#btnShareCopyAi').click();
+    await new Promise((r) => setTimeout(r, 200));
+    const selVal = document.querySelector('#shareServerSelect').value;
+    const link = window.__copied[0] || '';
+    const aiText = window.__copied[1] || '';
+    return { link, aiText, selVal, hashBefore: link.split('#')[0], hasHash: link.includes('#v=1&server='), linkLen: link.length, aiLen: aiText.length };
+  })()`);
+  const legacyPairCodeNow = await pageEval(`document.querySelector('#pairCode').textContent`);
+  const legacyAiJsonMatch = shareLegacyCopy.aiText.match(/参数 JSON（[^）]*）：(\{[^\n]+\})/);
+  const legacyJsonObj = legacyAiJsonMatch ? JSON.parse(legacyAiJsonMatch[1]) : null;
+  check('分享链接与 AI 文案：参数全在 #hash（HTTP 前缀不含配对码/apiToken），文案含可用参数 JSON 与 phonefloat:// 链接且绝不含 apiToken/pfd_',
+    shareLegacyCopy.link.startsWith(shareLegacyCopy.selVal + '/connect.html#') && shareLegacyCopy.hasHash
+    && !shareLegacyCopy.hashBefore.includes('?') && !shareLegacyCopy.link.includes(apiTokenOnDisk)
+    && shareLegacyCopy.aiText.includes('phonefloat://pair?server=') && !shareLegacyCopy.aiText.includes(apiTokenOnDisk)
+    && !/pfd_[0-9a-f]{16,}/.test(shareLegacyCopy.aiText) && !!legacyJsonObj
+    && legacyJsonObj.code === legacyPairCodeNow && legacyJsonObj.server === shareLegacyCopy.selVal,
+    `link=${shareLegacyCopy.link.slice(0, 70)} jsonOk=${!!legacyJsonObj}`);
+
+  // SHARE-3：用第二个独立 Chrome 实例打开真实引导页 HTML（测试服务只绑 127.0.0.1 故从 BASE 拉取页面；hash 参数里携带分享的服务器地址，与真实浏览器行为一致）
+  const guidePageUrlOnLoopback = BASE + '/connect.html#' + shareLegacyCopy.link.split('#')[1];
+  const guideChrome = await launchChromePage(guidePageUrlOnLoopback, { width: 420, height: 900 });
+  extraChromeHandles.push(guideChrome);
+  await sleep(800);
+  const guideEval = async (expr) => {
+    const r = await guideChrome.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error('引导页脚本异常：' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    return r.result.value;
+  };
+  const guideUi = await guideEval(`(() => {
+    const btn = document.querySelector('#btnOpenApp');
+    const href = btn.getAttribute('href') || '';
+    const u = href.startsWith('phonefloat://') ? new URL(href) : null;
+    return {
+      alertText: document.querySelector('#connectAlert').textContent,
+      alertClass: document.querySelector('#connectAlert').className,
+      href,
+      disabled: btn.classList.contains('disabled') || !href.startsWith('phonefloat://'),
+      serverParam: u ? u.searchParams.get('server') : '',
+      codeParam: u ? u.searchParams.get('code') : '',
+      aiText: document.querySelector('#aiReadableText').textContent,
+      manualCode: document.querySelector('#manualCode').textContent,
+      qrSrcLen: (document.querySelector('#connectQr').src || '').length,
+    };
+  })()`);
+  check('connect.html 引导页：一键打开 APP 按钮 href 参数与分享一致、显示大号配对码与二维码、AI 纯文本可读且含无障碍指引',
+    !guideUi.disabled && guideUi.serverParam === shareLegacyCopy.selVal && guideUi.codeParam === legacyPairCodeNow
+    && guideUi.manualCode === legacyPairCodeNow && guideUi.qrSrcLen > 100
+    && guideUi.aiText.includes('"code":"' + legacyPairCodeNow + '"') && guideUi.aiText.includes('PhoneFloat 手机端')
+    && guideUi.consoleErrors === undefined && guideChrome.consoleErrors.length === 0,
+    `alert=${guideUi.alertClass} server=${guideUi.serverParam}`);
+
+  // SHARE-4：同一引导页实例依次验证「过期 V2」「公网明文 http」「回环 127.0.0.1」三种边界提示
+  const expiredV2Hash = 'v=2&server=' + encodeURIComponent(shareLegacyCopy.selVal) + '&pairingId=pp_0123456789abcdef0123456789abcdef&secret=' + 'a'.repeat(32) + '&exp=' + String(Date.now() - 60000);
+  await guideChrome.send('Page.navigate', { url: BASE + '/connect.html#' + expiredV2Hash });
+  await sleep(600);
+  const expUi = await guideEval(`({ cls: document.querySelector('#connectAlert').className, text: document.querySelector('#connectAlert').textContent, disabled: document.querySelector('#btnOpenApp').classList.contains('disabled') })`);
+
+  await guideChrome.send('Page.navigate', { url: BASE + '/connect.html#server=' + encodeURIComponent('http://8.8.8.8:5173') + '&code=123456' });
+  await sleep(600);
+  const pubHttpUi = await guideEval(`({ cls: document.querySelector('#connectAlert').className, text: document.querySelector('#connectAlert').textContent, disabled: document.querySelector('#btnOpenApp').classList.contains('disabled') })`);
+
+  await guideChrome.send('Page.navigate', { url: BASE + '/connect.html#server=' + encodeURIComponent('http://127.0.0.1:5173') + '&code=123456' });
+  await sleep(600);
+  const loopUi = await guideEval(`({ cls: document.querySelector('#connectAlert').className, text: document.querySelector('#connectAlert').textContent, disabled: document.querySelector('#btnOpenApp').classList.contains('disabled'), href: document.querySelector('#btnOpenApp').getAttribute('href') || '' })`);
+
+  check('引导页安全边界实测：过期 V2 硬拒、公网 IP 明文 http 硬拒、回环 127.0.0.1 给出「手机连自己」大白话警告并留给 adb reverse 用户确认入口',
+    expUi.cls.includes('err') && expUi.text.includes('过期') && expUi.disabled
+    && pubHttpUi.cls.includes('err') && pubHttpUi.text.includes('公网') && pubHttpUi.disabled
+    && loopUi.cls.includes('warn') && loopUi.text.includes('手机自己') && !loopUi.disabled && loopUi.href.startsWith('phonefloat://pair?'),
+    `exp=${expUi.disabled} pub=${pubHttpUi.disabled} loop=${loopUi.disabled}`);
+
+  // SHARE-5：切到 V2 broker 模式复制 AI 文案——剪贴板含完整 V2 参数，但网页 innerHTML 绝不出现 secret 与 apiToken
+  const shareV2 = await pageEval(`(async () => {
+    const sel = document.querySelector('#pairQrModeSelect');
+    sel.value = 'broker';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      if ((document.querySelector('#pairBrokerStatus').textContent || '').includes('等待手机扫码')) break;
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+    window.__copied = [];
+    document.querySelector('#btnShareCopyAi').click();
+    await new Promise((r) => setTimeout(r, 200));
+    const aiText = window.__copied[0] || '';
+    const m = aiText.match(/"secret":"([A-Za-z0-9_-]{32})"/);
+    window.__dbgShareV2Status = (document.querySelector('#pairBrokerStatus').textContent || '') + '|copiedLen=' + window.__copied.length;
+    const secretVal = m ? m[1] : '';
+    const htmlDump = document.documentElement.innerHTML;
+    return {
+      hasV2Uri: aiText.includes('phonefloat://pair?v=2&'), hasSecretInAi: Boolean(secretVal),
+      secretLen: secretVal.length, pidMatch: /"pairingId":"pp_[0-9a-f]{32}"/.test(aiText),
+      secretInDomHtml: Boolean(secretVal) && htmlDump.includes(secretVal),
+      apiTokenInShareCard: (document.querySelector('#shareConfigCard') || { innerHTML: '' }).innerHTML.includes(${JSON.stringify(apiTokenOnDisk)}),
+      secretInShareCard: Boolean(secretVal) && (document.querySelector('#shareConfigCard') || { innerHTML: '' }).innerHTML.includes(secretVal),
+      backToLegacy: true,
+      statusInfo: window.__dbgShareV2Status || '',
+      aiHead: aiText.slice(0, 60),
+    };
+  })()`);
+  check('V2 模式一键分享：AI 文案带完整 V2 参数供粘贴，但网页 DOM 与分享卡片零 secret、分享卡片零 apiToken（闭包隔离）',
+    shareV2.hasV2Uri && shareV2.hasSecretInAi && shareV2.pidMatch && !shareV2.secretInDomHtml && !shareV2.apiTokenInShareCard && !shareV2.secretInShareCard,
+    JSON.stringify({ hasV2Uri: shareV2.hasV2Uri, pidMatch: shareV2.pidMatch, secretInDomHtml: shareV2.secretInDomHtml }));
+
+  await pageEval(`(() => {
+    const sel = document.querySelector('#pairQrModeSelect');
+    sel.value = 'legacy';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    delete window.__copied;
+    return true;
+  })()`);
+
+  check('浏览器控制台零报错与未捕获异常', consoleErrors.length === 0 && guideChrome.consoleErrors.length === 0,
+    consoleErrors.concat(guideChrome.consoleErrors).slice(0, 2).join(' | '));
 
   console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);
   cleanup(failed ? 1 : 0);

@@ -250,6 +250,29 @@
                 <button class="btn-ghost" id="btnCopyPair" type="button">复制配对信息</button>
               </div>
               <p class="fine">手机 App 填「服务器地址 + 这 6 位码」配对，成功后换独立 token 连入。跨网需先用反向隧道把本服务暴露到公网（见「接入」）。</p>
+
+              <div id="shareConfigCard" style="margin-top:14px;padding:12px;border:1px solid #99f6e4;border-radius:10px;background:#f0fdfa">
+                <div class="row" style="justify-content:space-between;align-items:center">
+                  <strong style="color:#115e59;font-size:15px">一键分享给同事 / 新手（点链接就能配）</strong>
+                </div>
+                <p class="fine" style="margin:6px 0">把链接发给同事的微信/QQ，或直接发给豆包、WorkBuddy：同事手机点开链接就是三步引导页，也能把整段文案粘贴进 APP 一键识别。链接里不含长期管理密码（apiToken）。</p>
+                <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px">
+                  <label class="pair-label" for="shareServerSelect">手机访问本服务的地址</label>
+                  <select id="shareServerSelect" class="field" style="min-width:260px"></select>
+                </div>
+                <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px;align-items:center">
+                  <label class="pair-label" for="shareApkUrlInput">APK 下载地址（可选）</label>
+                  <input id="shareApkUrlInput" class="field" type="url" style="flex:1;min-width:220px" spellcheck="false" value="https://github.com/kaixinzhang349-rgb/phonefloat/releases">
+                </div>
+                <p class="fine" id="shareSummaryText" style="margin:8px 0 4px"></p>
+                <p class="fine" id="shareHelpMsg" role="status" style="margin:2px 0;color:#0f766e"></p>
+                <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px">
+                  <button class="btn-primary" id="btnShareCopyLink" type="button">复制手机一键配对链接</button>
+                  <button class="btn-primary" id="btnShareCopyAi" type="button" style="background:#0f766e">复制给豆包 / WorkBuddy 的配置文案</button>
+                  <button class="btn-ghost" id="btnSharePreview" type="button">预览新手引导页</button>
+                </div>
+                <p class="fine" style="margin-top:6px">小提示：同一 Wi-Fi 下如需同事直接下载 APK，可把安装包命名为 <code>phonefloat.apk</code> 放进程序 <code>web/</code> 目录，再把上方 APK 地址改成 <code>http://电脑IP:端口/phonefloat.apk</code>（服务端已支持静态返回 .apk）。</p>
+              </div>
             </div>
           </section>
 

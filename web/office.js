@@ -14,6 +14,8 @@
     pairCode: '------',
     pairExpiresAt: 0,
     publicUrl: '',
+    lanIps: [],
+    bindHost: '',
     apiToken: '',
     macros: [],
     routine: { auto: { running: false, count: 0, intervalMs: 8000, jitterPct: 20 }, macro: { running: false } },
@@ -205,10 +207,20 @@
     pollTimer: null,
   };
 
+  // 一键分享卡片闭包状态：含一次性 secret 的链接与文案只存内存，绝不写入 DOM innerHTML/属性/title/localStorage
+  let shareSelectionManual = false;
+  let lastShareOptionsKey = '';
+  let lastShareSummarySig = '';
+  const shareState = { guideUrl: '', deepLink: '', aiText: '', server: '', ready: false };
+
   function clearBrokerSecret() {
     brokerPair.secret = '';
     brokerPair.uri = '';
     brokerPair.qrDataUrl = '';
+    shareState.guideUrl = '';
+    shareState.deepLink = '';
+    shareState.aiText = '';
+    shareState.ready = false;
   }
 
   function stopBrokerPoll() {
@@ -477,6 +489,7 @@
       if (v === qrMode) return;
       qrMode = v;
       qrLastCode = '';
+      renderShareCard();
       if (qrMode !== 'broker') {
         resetBrokerPair('idle', '');
       } else {
@@ -492,7 +505,236 @@
       if (qrMode === 'broker') void startBrokerPairSession();
     });
   }
-  window.addEventListener('pagehide', () => { resetBrokerPair('idle', ''); });
+
+  /* ---------------- 一键分享卡片（丢链接 / 丢给豆包、WorkBuddy 即可配） ---------------- */
+
+  const shareCard = $('#shareConfigCard');
+  const shareServerSelect = $('#shareServerSelect');
+  const shareApkUrlInput = $('#shareApkUrlInput');
+  const shareSummaryText = $('#shareSummaryText');
+  const shareHelpMsg = $('#shareHelpMsg');
+
+  function isLoopbackUrl(u) {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(u || '').replace(/\/+$/, ''));
+  }
+
+  function isPrivateHttpUrl(u) {
+    try {
+      const url = new URL(u);
+      if (url.protocol !== 'http:') return false;
+      const h = url.hostname;
+      if (isLoopbackUrl(u)) return false;
+      const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+      if (!m) return false;
+      const parts = m.slice(1).map(Number);
+      if (parts.some((n) => n < 0 || n > 255)) return false;
+      return parts[0] === 10 || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] === 192 && parts[1] === 168);
+    } catch { return false; }
+  }
+
+  function safeApkUrlForHash(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      if (u.username || u.password) return '';
+      return s;
+    } catch { return ''; }
+  }
+
+  function buildShareCandidates() {
+    const out = [];
+    const add = (url, label) => {
+      const u = String(url || '').replace(/\/+$/, '');
+      if (u && !out.some((x) => x.url === u)) out.push({ url: u, label });
+    };
+    if (S.publicUrl) add(S.publicUrl, '自定义/公网地址（publicUrl）：' + S.publicUrl.replace(/\/+$/, ''));
+    const locOrigin = String(location.origin || '').replace(/\/+$/, '');
+    if (locOrigin && !isLoopbackUrl(locOrigin)) add(locOrigin, '当前网页访问地址（推荐）：' + locOrigin);
+    const portSuffix = location.port ? ':' + location.port : '';
+    const proto = location.protocol === 'https:' ? 'https:' : 'http:';
+    if (Array.isArray(S.lanIps)) {
+      for (const ip of S.lanIps) {
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(String(ip)) && !String(ip).startsWith('127.')) {
+          add(proto + '//' + ip + portSuffix, '电脑局域网地址：' + proto + '//' + ip + portSuffix);
+        }
+      }
+    }
+    if (locOrigin) add(locOrigin, (isLoopbackUrl(locOrigin) ? '当前页面地址（回环，手机跨机连不上）：' : '当前页面地址：') + locOrigin);
+    return out;
+  }
+
+  function renderShareCard() {
+    if (!shareCard || !shareServerSelect || !shareSummaryText) return;
+    const candidates = buildShareCandidates();
+    const key = candidates.map((c) => c.url).join('|');
+    if (key !== lastShareOptionsKey) {
+      lastShareOptionsKey = key;
+      const prev = shareServerSelect.value;
+      shareServerSelect.textContent = '';
+      for (const c of candidates) {
+        const opt = document.createElement('option');
+        opt.value = c.url;
+        opt.textContent = c.label;
+        shareServerSelect.appendChild(opt);
+      }
+      if (shareSelectionManual && candidates.some((c) => c.url === prev)) {
+        shareServerSelect.value = prev;
+      } else {
+        const best = candidates.find((c) => !isLoopbackUrl(c.url));
+        if (best) shareServerSelect.value = best.url;
+      }
+    }
+    const server = String(shareServerSelect.value || '').replace(/\/+$/, '');
+    shareState.server = server;
+    shareState.ready = false;
+    shareState.guideUrl = '';
+    shareState.deepLink = '';
+    shareState.aiText = '';
+
+    const apkUrl = safeApkUrlForHash(shareApkUrlInput ? shareApkUrlInput.value : '');
+    let safetyLine = isLoopbackUrl(server)
+      ? '⚠️ 警告：当前选中的是回环地址（127.0.0.1/localhost），普通手机点链接会连手机自己！请把上方下拉框切换成电脑的 Wi-Fi 局域网 IP（如 192.168.x.x）。'
+      : isPrivateHttpUrl(server)
+        ? '提示：这是局域网 Wi-Fi 明文 HTTP 连接，仅限自家或可信办公网络（公网请配置 HTTPS）。'
+        : (String(server).startsWith('https:') ? '连接方式：HTTPS 加密链路，可公网分享。' : '提示：该地址是非私网 HTTP 明文（如 169.254 链路本地地址），手机端安全策略可能拒绝连接，建议切换下拉框里的 192.168.x.x 地址。');
+    if (S.bindHost && isLoopbackUrl('http://' + String(S.bindHost).replace(/^\[|\]$/g, '')) && !isLoopbackUrl(server)) {
+      safetyLine += ' 另注意：当前服务只监听本机回环（' + S.bindHost + '），手机跨机 Wi-Fi 访问前需先设 HOST=<电脑局域网IP> 重启服务（或设 HOST=0.0.0.0 并留意防火墙仅限内网放行管理面风险）。';
+    }
+
+    let summary = '';
+    let modeText = '';
+    let paramsObj = null;
+    let hashQuery = '';
+    let deepLink = '';
+
+    if (qrMode === 'broker') {
+      if (brokerPair.status === 'waiting' && brokerPair.secret && brokerPair.pairingId && brokerPair.expiresAt > Date.now()) {
+        deepLink = 'phonefloat://pair?v=2&server=' + encodeURIComponent(server)
+          + '&pairingId=' + brokerPair.pairingId + '&secret=' + brokerPair.secret + '&exp=' + brokerPair.expiresAt;
+        const encServer = encodeURIComponent(server);
+        const bytes = new TextEncoder().encode(deepLink).length;
+        if (encServer.length <= 200 && bytes === 133 + encServer.length && bytes <= 333) {
+          const leftSec = Math.max(0, Math.ceil((brokerPair.expiresAt - Date.now()) / 1000));
+          modeText = 'V2 安全加密配对（一次性密钥）';
+          paramsObj = { v: '2', server: server, pairingId: brokerPair.pairingId, secret: brokerPair.secret, exp: brokerPair.expiresAt };
+          hashQuery = 'v=2&server=' + encServer + '&pairingId=' + brokerPair.pairingId + '&secret=' + brokerPair.secret + '&exp=' + brokerPair.expiresAt;
+          summary = `分享模式：V2 安全加密配对 ｜ 服务器：${server} ｜ 一次性密钥剩余 ${leftSec} 秒有效（密钥只存在本页内存，不写网页 HTML）。`;
+        } else {
+          summary = '当前服务器地址编码后过长（超过 V2 二维码 333 字节限制），请换一个较短的局域网 IP 或 HTTPS 地址再分享。';
+        }
+      } else {
+        summary = brokerPair.status === 'creating'
+          ? '正在向服务器申请一次性安全配对凭据，请稍候 1 秒…'
+          : '安全配对凭据尚未就绪或已失效（状态：' + brokerPair.status + '）。请点上方「刷新安全配对码」生成新的安全码后再分享。';
+      }
+    } else {
+      const expired = S.pairExpiresAt > 0 && Date.now() > S.pairExpiresAt;
+      if (/^\d{6}$/.test(S.pairCode) && !expired) {
+        deepLink = 'phonefloat://pair?server=' + encodeURIComponent(server) + '&code=' + S.pairCode;
+        modeText = '传统 6 位临时配对码';
+        paramsObj = { server: server, code: S.pairCode };
+        hashQuery = 'v=1&server=' + encodeURIComponent(server) + '&code=' + S.pairCode;
+        const expClock = S.pairExpiresAt ? new Date(S.pairExpiresAt).toLocaleTimeString() : '';
+        summary = `分享模式：传统 6 位码配对 ｜ 服务器：${server} ｜ 配对码：${S.pairCode}${expClock ? '（' + expClock + ' 前有效）' : ''}`;
+      } else {
+        summary = '当前 6 位配对码已过期或尚未就绪，请先点上方「换一个配对码」生成新配对码后再分享。';
+      }
+    }
+
+    if (deepLink && paramsObj) {
+      shareState.deepLink = deepLink;
+      if (apkUrl) hashQuery += '&apk=' + encodeURIComponent(apkUrl);
+      shareState.guideUrl = server + '/connect.html#' + hashQuery;
+      shareState.ready = true;
+      const serverDisplay = isLoopbackUrl(server) ? server + '（回环地址，仅 USB adb reverse/同机调试可用）' : server;
+      const codeLine = paramsObj.code ? ('配对码：' + paramsObj.code + '\n') : '';
+      const linkLine = '配对链接：' + deepLink + '\n';
+      const guideLine = '一键配对引导页（手机浏览器点开）：' + shareState.guideUrl + '\n';
+      const apkLine = apkUrl ? ('APP 下载地址：' + apkUrl + '\n') : ('APP 下载页：https://github.com/kaixinzhang349-rgb/phonefloat/releases\n');
+      shareState.aiText = [
+        '【PhoneFloat 手机一键配置 · 直接转发给同事本人，或整段丢给豆包 / WorkBuddy 即可】',
+        '',
+        '一、给新手同事（按 1→2→3 操作即可）',
+        '1. 若手机还没装 APP，先点这里下载安装：' + (apkUrl || 'https://github.com/kaixinzhang349-rgb/phonefloat/releases'),
+        '2. 用手机浏览器打开下面这个「一键配对引导页」，按页面大字提示点「打开 APP 自动配对」：',
+        '   ' + shareState.guideUrl,
+        '3. 若链接在聊天软件里点不开：先复制本整段文字，再打开手机上的 PhoneFloat APP，点最上面的「从剪贴板粘贴并一键配对」，核对弹窗地址后点确认。',
+        '',
+        '二、给 AI 助手（豆包 / WorkBuddy 等）的说明（请严格按参数执行，勿自行改写）',
+        '- 任务：协助用户把手机通过 PhoneFloat 连接到上述服务器（' + modeText + '）。',
+        '- 服务器地址：' + serverDisplay,
+        codeLine ? '- ' + codeLine.trimEnd('\n') : '- 模式：V2 一次性加密配对（无需手输 6 位码）',
+        '- 参数 JSON（完整凭据参数，仅在用户主动确认配对时使用）：' + JSON.stringify(paramsObj),
+        guideLine.trimEnd('\n') ? '- ' + guideLine.trimEnd('\n') : '',
+        apkLine.trimEnd('\n') ? '- ' + apkLine.trimEnd('\n') : '',
+        '- 直达 APP 协议：' + deepLink,
+        '- 本段不含长期管理密码或长期设备令牌，只包含限时配对凭据（人工核对参数 JSON 即可）。',
+        '- 如果你是有执行能力的助手（如 WorkBuddy）：可先请求 ' + server + '/health 验证服务在线（不带任何 token）；然后指导用户在手机 APP 上确认配对，或把上面「参数 JSON」+「直达 APP 协议」发给用户。不得替用户把地址改为公网明文 http。',
+        '- 配对成功后必须提醒用户：在 Android 系统无障碍设置中开启「PhoneFloat 手机端」，否则无法执行滑屏/点击指令。',
+        '',
+        '三、' + safetyLine,
+      ].filter((line) => line !== '').join('\n');
+    }
+
+    const sig = summary + '|' + safetyLine + '|' + String(shareState.ready);
+    if (sig !== lastShareSummarySig) {
+      lastShareSummarySig = sig;
+      shareSummaryText.textContent = summary;
+      if (shareHelpMsg) {
+        shareHelpMsg.textContent = safetyLine;
+        shareHelpMsg.style.color = isLoopbackUrl(server) ? '#b91c1c' : (isPrivateHttpUrl(server) ? '#b45309' : '#0f766e');
+      }
+    }
+  }
+
+  if (shareServerSelect) {
+    shareServerSelect.addEventListener('change', () => {
+      shareSelectionManual = true;
+      renderShareCard();
+    });
+  }
+  if (shareApkUrlInput) {
+    shareApkUrlInput.addEventListener('input', () => renderShareCard());
+  }
+  const btnShareCopyLink = $('#btnShareCopyLink');
+  const btnShareCopyAi = $('#btnShareCopyAi');
+  const btnSharePreview = $('#btnSharePreview');
+  if (btnShareCopyLink) {
+    btnShareCopyLink.addEventListener('click', () => {
+      renderShareCard();
+      btnShareCopyLink.blur();
+      if (!shareState.ready || !shareState.guideUrl) { PF.toast('配对信息未就绪，请先按上方提示刷新配对码'); return; }
+      void copyText(shareState.guideUrl, '配对链接已复制，发给同事手机点开即可');
+    });
+  }
+  if (btnShareCopyAi) {
+    btnShareCopyAi.addEventListener('click', () => {
+      renderShareCard();
+      btnShareCopyAi.blur();
+      if (!shareState.ready || !shareState.aiText) { PF.toast('配对信息未就绪，请先按上方提示刷新配对码'); return; }
+      void copyText(shareState.aiText, '已复制配置文案，直接粘贴给同事或豆包/WorkBuddy');
+    });
+  }
+  if (btnSharePreview) {
+    btnSharePreview.addEventListener('click', () => {
+      renderShareCard();
+      btnSharePreview.blur();
+      if (!shareState.ready || !shareState.guideUrl) { PF.toast('配对信息未就绪，无法预览'); return; }
+      window.open(shareState.guideUrl, '_blank', 'noopener');
+    });
+  }
+
+  window.addEventListener('pagehide', () => {
+    resetBrokerPair('idle', '');
+    shareState.guideUrl = '';
+    shareState.deepLink = '';
+    shareState.aiText = '';
+    shareState.ready = false;
+  });
+  renderShareCard();
+  setInterval(renderShareCard, 1000);
 
   btnNewPair.addEventListener('click', () => { btnNewPair.blur(); PF.send({ type: 'newPairCode' }); });
   btnCopyPair.addEventListener('click', () => {
@@ -726,6 +968,8 @@
     if (typeof msg.pairCode === 'string') S.pairCode = msg.pairCode;
     if ('pairExpiresAt' in msg) S.pairExpiresAt = Number(msg.pairExpiresAt) || 0;
     if (typeof msg.publicUrl === 'string') S.publicUrl = msg.publicUrl;
+    if (Array.isArray(msg.lanIps)) S.lanIps = msg.lanIps;
+    if (typeof msg.bindHost === 'string') S.bindHost = msg.bindHost;
     if (typeof msg.apiToken === 'string' && msg.apiToken) S.apiToken = msg.apiToken;
     if (Array.isArray(msg.macros)) S.macros = msg.macros;
     if (msg.routine) S.routine = msg.routine;
@@ -747,6 +991,7 @@
     renderTransport();
     renderSimple();
     refreshStepParams();
+    renderShareCard();
   }
 
   PF.onServer = (msg) => {
@@ -756,6 +1001,7 @@
       S.pairCode = msg.code || S.pairCode;
       S.pairExpiresAt = Number(msg.expiresAt) || 0;
       renderPair();
+      renderShareCard();
       return;
     }
     if (msg.type === 'macros') {

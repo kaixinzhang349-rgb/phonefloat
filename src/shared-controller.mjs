@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -583,6 +584,32 @@ export function createSharedController(options = {}) {
     }
   }
 
+  // 仅向已认证的浏览器 /ws 通道提供本机非回环 IPv4 候选（优先真实 Wi-Fi/局域网 192.168 段，Hyper-V 虚拟网卡与 APIPA 169.254 排后）
+  function listLocalIpv4Candidates() {
+    const out = [];
+    try {
+      const nets = os.networkInterfaces();
+      for (const name of Object.keys(nets)) {
+        for (const ni of (nets[name] || [])) {
+          if (!ni || ni.internal) continue;
+          const fam = typeof ni.family === 'string' ? ni.family : (ni.family === 4 ? 'IPv4' : '');
+          if (fam !== 'IPv4' || typeof ni.address !== 'string' || net.isIP(ni.address) !== 4) continue;
+          if (!out.includes(ni.address)) out.push(ni.address);
+        }
+      }
+    } catch { /* ignore */ }
+    const rank = (ip) => {
+      if (ip.startsWith('192.168.')) return 0;
+      if (ip.startsWith('10.')) return 1;
+      if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return 2; // 172.16-31 含 Docker/Hyper-V 虚拟交换机，排在真实 192.168 Wi-Fi 之后
+      if (ip.startsWith('169.254.')) return 4; // APIPA 链路本地通常手机不可达，放最后
+      return 3;
+    };
+    return out.sort((a, b) => (rank(a) - rank(b)) || a.localeCompare(b, undefined, { numeric: true }));
+  }
+
+  let mgmtBindHost = '127.0.0.1';
+
   function publicState() {
     const snap = connectionManager.getStatusSnapshot();
     const cfg = configStore.data;
@@ -598,6 +625,8 @@ export function createSharedController(options = {}) {
       pairExpiresAt: pairing.expiresAt,
       securityDegraded: Boolean(securityDegraded),
       publicUrl: cfg.settings.publicUrl || '',
+      lanIps: listLocalIpv4Candidates(),
+      bindHost: mgmtBindHost,
       apiToken: cfg.apiToken,
       macros: cfg.macros,
       routine: routinePublic(),
@@ -1993,6 +2022,7 @@ export function createSharedController(options = {}) {
 
     const mgmtPort = Number(options.port !== undefined ? options.port : 5173);
     const mgmtHost = options.host || '127.0.0.1';
+    mgmtBindHost = mgmtHost;
     const mgmtServer = createPlaneServer('management');
     const mgmtAddr = await listenHttp(mgmtServer, mgmtPort, mgmtHost);
 
