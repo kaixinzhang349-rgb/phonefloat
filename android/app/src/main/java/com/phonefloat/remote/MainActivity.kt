@@ -36,7 +36,8 @@ import java.util.concurrent.TimeUnit
 /**
  * 配对入口（F10）：
  * - 支持旧 V1（server + 6 位 code）与 V2（v=2 + server + pairingId + secret + exp，ECDH 加密信封下发 token）。
- * - 统一经 BrokerPairPayloadParser.parse(queryMap, nowMs, true) 分流，未知 v 与非回环 http:// 在发请求前拒绝。
+ * - 统一经 BrokerPairPayloadParser.parse(queryMap, nowMs, true, true) 分流；用户已批准 RFC1918 私网 HTTP 配对，
+ *   公网 IP 与域名 http:// 在发请求前拒绝，私网 http 一律弹明文风险确认框后由本人确认才继续。
  * - SharedPreferences("pf") 仍只写原 4 键：serverUrl、token、deviceId、deviceName。
  */
 class MainActivity : Activity() {
@@ -496,7 +497,7 @@ class MainActivity : Activity() {
     private fun lanSecurityNoticeForServer(server: String): String {
         val trimmed = server.trimEnd('/')
         return if (LanSecurityPolicy.isPrivateLanHttpUrl(trimmed)) {
-            "\n\n⚠️ 局域网明文风险提示：当前地址为 http 私网明文（仅限 192.168.x.x / 10.x.x.x / 172.16-31.x.x 等内网 IP）。若使用 6 位码配对，令牌在同一 Wi-Fi 内未加密传输；请确认这是自家或可信办公网络，公共 Wi-Fi 请勿连接！"
+            "\n\n⚠️ 局域网明文风险提示：当前地址为 http 私网明文（仅限 10/8、172.16-31、192.168 内网 IP）。在公共或不可信 Wi-Fi 下，未加密网络传输可能被同网段设备窃听或篡改（6 位码模式还会直接暴露设备令牌）；请仅在自家或可信办公网络使用！"
         } else {
             ""
         }
@@ -656,9 +657,10 @@ class MainActivity : Activity() {
             toast("安全配对二维码已过期，请重新扫码")
             return
         }
-        if (!BrokerPairPayloadParser.isAllowedPairServerUrl(p.server, true)) {
+        // 与用户批准的策略一致：HTTPS/回环 + RFC1918 私网 IPv4 HTTP（公网 IP/域名 http 仍硬拒），私网 http 已在确认框明示风险
+        if (!LanSecurityPolicy.isAllowedPairServerUrl(p.server, allowPrivateLanHttp = true, releaseBuild = true)) {
             clearPendingBrokerMemory()
-            toast("服务器地址不安全，已拒绝连接")
+            toast("服务器地址不安全（需 HTTPS、回环或局域网私网 IP），已拒绝连接")
             return
         }
         if (pairingInProgress) {

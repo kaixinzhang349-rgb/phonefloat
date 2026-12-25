@@ -115,6 +115,10 @@ for (const f of ['BrokerPairCrypto.kt', 'BrokerPairPayload.kt', 'RelayAuthSessio
   check('F10 startPair 走用户批准的 LanSecurityPolicy 私网白名单校验，仍保留 6 位码与确认弹窗',
     startPairSlice.includes('LanSecurityPolicy.isAllowedPairServerUrl(base, allowPrivateLanHttp = true, releaseBuild = true)')
     && m.includes('showPairConfirmDialog(') && m.includes('lanSecurityNoticeForServer('));
+  check('私网 V2 端到端二次门禁闭环：startBrokerPair 执行前复核 LanSecurityPolicy（不再误用仅 HTTPS/回环的双参 isAllowedPairServerUrl）且仍先弹确认框',
+    brokerSlice.includes('LanSecurityPolicy.isAllowedPairServerUrl(p.server, allowPrivateLanHttp = true, releaseBuild = true)')
+    && !brokerSlice.includes('BrokerPairPayloadParser.isAllowedPairServerUrl(p.server, true)')
+    && m.includes('sb.append(lanSecurityNoticeForServer(pending.server))'));
   check('新手粘贴配对安全：仅在用户点击回调里读一次剪贴板（无后台偷读）、只弹确认框绝不直接配对落 prefs',
     pasteSlice.includes('primaryClip') && shareTextSlice.includes('ShareLinkPairParser.parseText(text, nowMs, allowPrivateLanHttp = true)')
     && !shareTextSlice.includes('prefs.edit()') && !shareTextSlice.includes('startPair()') && !shareTextSlice.includes('startConnectionService()')

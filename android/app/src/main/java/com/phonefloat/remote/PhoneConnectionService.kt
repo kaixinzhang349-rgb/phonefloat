@@ -179,7 +179,7 @@ class PhoneConnectionService : Service() {
         }
     }
 
-    /** 直连 /device 路径：只连接 /device、认证后发 hello，绝不发 relay_auth；非回环强制 wss（拒 http 明文）。 */
+    /** 直连 /device 路径：只连接 /device、认证后发 hello，绝不发 relay_auth；http 明文仅限回环或 RFC1918 私网 IPv4（公网/域名强制 https/wss）。 */
     private fun connectDirect(base: String, token: String) {
         val gen = invalidateAndCloseCurrentSocket()
         currentChannel = "direct"
