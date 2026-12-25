@@ -9,11 +9,12 @@ export function redactSensitive(text) {
   let s = String(text == null ? '' : text);
   // URL userinfo 账号密码
   s = s.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/g, '$1<redacted>@');
-  // query 中常见凭据参数
-  s = s.replace(/([?&](?:token|apiToken|ticket|secret|password|pairCode)=)[^&\s]+/gi, '$1<redacted>');
+  // query 中常见凭据参数（含 deviceNonce）
+  s = s.replace(/([?&](?:token|apiToken|ticket|secret|password|pairCode|deviceNonce)=)[^&\s]+/gi, '$1<redacted>');
   // 独立出现的 PhoneFloat 凭据前缀串
   s = s.replace(/\bpfd_[0-9a-f]{12,}\b/gi, 'pfd_<redacted>');
   s = s.replace(/\bpf_[0-9a-f]{12,}\b/gi, 'pf_<redacted>');
+  s = s.replace(/\brt_[0-9a-f]{12,}\b/gi, 'rt_<redacted>');
   return s.slice(0, 500);
 }
 
@@ -51,7 +52,7 @@ export function createAuditLogger({ filePath, maxBytes = 5 * 1024 * 1024, maxFil
       detail: redactSensitive(detail),
     };
     for (const k of Object.keys(extra || {})) {
-      if (!/token|secret|hash|key|ticket|password|paircode/i.test(k)) {
+      if (!/token|secret|hash|key|ticket|password|paircode|nonce/i.test(k)) {
         rec[k] = typeof extra[k] === 'string' ? redactSensitive(extra[k]) : extra[k];
       }
     }
