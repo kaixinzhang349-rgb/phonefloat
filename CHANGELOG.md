@@ -9,11 +9,14 @@ All notable changes to PhoneFloat are documented here. Format follows
 
 - **Macro visual editing**: custom macros can be loaded back into the builder, renamed and saved in place; draft steps can move up/down or be deleted before saving.
 - **Macro stop control**: new `stopMacro` browser message, `macroStopAck` response and console stop button. Waiting between steps is interrupted immediately; a step already sent to the phone still settles through its real ACK/timeout path.
+- **Clearer macro workspace UX**: primary actions stay visible while reorder/copy/delete move into an expandable More tray; the tray scrolls into view when opened. The console shows the selected/bound target phone, draft step count and total wait time, accessible action names, persistent save status and a 390px-safe responsive layout.
+- **Save confirmation and draft protection**: `saveMacro` accepts a `clientCommandId` and answers with `macroSaveAck`; the editor clears only after confirmed persistence.
 
 ### Fixed
 
 - **Macros stay bound to their original device**: each run snapshots its steps and target device. Switching the selected device or disconnecting the target cancels the remaining sequence instead of sending it to another phone; disconnecting an unrelated device does not cancel the run.
 - **Truthful macro HTTP results**: `POST /api/macros/run` now returns the real `ok`, `cancelled`, `okSteps`, `failedSteps`, `completedSteps` and `totalSteps` instead of reporting `{ok:true}` after failed steps.
+- **No false macro-save success**: failed config writes roll back the in-memory create/update and return an error ACK. The browser keeps the current draft on write failure, disconnect or confirmation timeout and can retry after recovery.
 
 ## [0.2.5] — 2026-12-24
 

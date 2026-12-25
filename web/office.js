@@ -57,6 +57,10 @@
   const btnStopMacro = $('#btnStopMacro');
   const btnCancelEdit = $('#btnCancelEdit');
   const macroBuilderTitle = $('#macroBuilderTitle');
+  const macroFieldset = $('#macroFieldset');
+  const macroTargetHint = $('#macroTargetHint');
+  const macroDraftMeta = $('#macroDraftMeta');
+  const macroFormStatus = $('#macroFormStatus');
   const publicUrlInput = $('#publicUrlInput');
   const btnSavePublicUrl = $('#btnSavePublicUrl');
   const publicUrlHint = $('#publicUrlHint');
@@ -886,6 +890,9 @@
 
   let draftSteps = [];
   let editingMacroId = null;
+  let pendingMacroSave = null;
+  let macroSaveTimer = null;
+  let macroSaveSeq = 0;
 
   function describeStep(st) {
     const wait = st.waitMs ? ` · 等 ${st.waitMs}ms` : '';
@@ -903,20 +910,25 @@
   function renderMacros() {
     const mrun = (S.routine && S.routine.macro) || { running: false };
     if (!S.macros.length) { macroList.innerHTML = '<li class="device-empty">暂无宏</li>'; return; }
-    macroList.innerHTML = S.macros.map((m) => {
+    macroList.innerHTML = S.macros.map((m, macroIndex) => {
       const running = mrun.running && mrun.id === m.id;
       const steps = Array.isArray(m.steps) ? m.steps : [];
       const preview = steps.slice(0, 3).map(describeStep).join(' → ') + (steps.length > 3 ? ' …' : '');
       const runLabel = running ? (mrun.cancelling ? ' · 停止中' : ` · ${mrun.index + 1}/${mrun.total}`) : '';
       return `<li class="macro-item ${running ? 'running' : ''}" data-id="${esc(m.id)}">
-        <div class="macro-main"><b>${esc(m.name)}${runLabel}</b><small>${m.builtin ? '内置 · ' : ''}${steps.length} 步：${esc(preview)}</small></div>
+        <div class="macro-main"><b>${esc(m.name)}${runLabel}</b><small title="${esc(preview)}">${m.builtin ? '内置 · ' : ''}${steps.length} 步：${esc(preview)}</small></div>
         <div class="li-actions">
-          <button type="button" data-mact="run" ${mrun.running ? 'disabled' : ''}>运行</button>
-          <button type="button" data-mact="up" title="上移" aria-label="上移">↑</button>
-          <button type="button" data-mact="down" title="下移" aria-label="下移">↓</button>
-          ${m.builtin || mrun.running ? '' : '<button type="button" data-mact="edit" title="编辑名称与步骤">编辑</button>'}
-          <button type="button" data-mact="dup" title="复制">复制</button>
-          ${m.builtin ? '' : '<button type="button" data-mact="del">删除</button>'}
+          <button class="macro-run" type="button" data-mact="run" aria-label="运行宏：${esc(m.name)}" ${mrun.running ? 'disabled' : ''}>运行</button>
+          ${m.builtin || mrun.running ? '' : `<button type="button" data-mact="edit" aria-label="编辑宏：${esc(m.name)}" title="编辑名称与步骤">编辑</button>`}
+          <details class="macro-more">
+            <summary aria-label="更多操作：${esc(m.name)}">更多</summary>
+            <div class="macro-more-menu">
+              <button type="button" data-mact="up" aria-label="上移宏：${esc(m.name)}" ${macroIndex === 0 ? 'disabled' : ''}>↑ 上移</button>
+              <button type="button" data-mact="down" aria-label="下移宏：${esc(m.name)}" ${macroIndex === S.macros.length - 1 ? 'disabled' : ''}>↓ 下移</button>
+              <button type="button" data-mact="dup" aria-label="复制宏：${esc(m.name)}">复制</button>
+              ${m.builtin ? '' : `<button class="danger" type="button" data-mact="del" aria-label="删除宏：${esc(m.name)}">删除</button>`}
+            </div>
+          </details>
         </div>
       </li>`;
     }).join('');
@@ -932,29 +944,62 @@
     btnStopMacro.hidden = !m.running;
     btnStopMacro.disabled = Boolean(m.cancelling);
     btnStopMacro.textContent = m.cancelling ? '停止中…' : '停止宏';
+
+    const active = S.devices.find((d) => d.id === S.activeDeviceId);
+    let targetText = '当前目标：演示设备（Mock） · 仅模拟，不控制真机';
+    let targetWarn = false;
+    if (S.mode === 'adb') targetText = '当前目标：ADB 真机 · 运行前请确认';
+    else if (S.mode === 'device' && m.running) {
+      const bound = S.devices.find((d) => d.id === m.targetDeviceId);
+      targetText = `运行目标：${bound ? bound.name : '原设备'} · 已锁定，剩余步骤不会换机`;
+      targetWarn = !bound;
+    } else if (S.mode === 'device') {
+      targetText = active ? `当前目标：${active.name} · 运行前请确认` : '当前目标：未选择手机 · 请先到“设备”页选择';
+      targetWarn = !active;
+    }
+    macroTargetHint.textContent = targetText;
+    macroTargetHint.classList.toggle('warn', targetWarn);
     renderMacros();
   }
 
+  function setMacroFormStatus(text, kind = '') {
+    macroFormStatus.textContent = text || '';
+    macroFormStatus.className = 'macro-form-status' + (kind ? ` ${kind}` : '');
+  }
+
+  function setMacroSavePending(pending, run = false) {
+    macroFieldset.disabled = Boolean(pending);
+    btnSaveMacro.textContent = pending && !run ? '保存中…' : (editingMacroId ? '保存修改' : '保存宏');
+    btnRunDraft.textContent = pending && run ? '保存中…' : '保存并运行';
+  }
+
+  function clearPendingMacroSave() {
+    if (macroSaveTimer) clearTimeout(macroSaveTimer);
+    macroSaveTimer = null;
+    pendingMacroSave = null;
+  }
+
   function resetMacroDraft() {
+    clearPendingMacroSave();
     editingMacroId = null;
     draftSteps = [];
     macroName.value = '';
     macroBuilderTitle.textContent = '新建宏（按顺序执行，每步可带等待）';
-    btnSaveMacro.textContent = '保存宏';
-    btnRunDraft.textContent = '保存并运行';
     btnCancelEdit.hidden = true;
+    setMacroSavePending(false);
+    setMacroFormStatus('');
     renderDraftSteps();
   }
 
   function beginMacroEdit(m) {
-    if (!m || m.builtin || S.routine.macro.running) return;
+    if (!m || m.builtin || S.routine.macro.running || pendingMacroSave) return;
     editingMacroId = m.id;
     draftSteps = (m.steps || []).map((st) => ({ ...st }));
     macroName.value = m.name;
     macroBuilderTitle.textContent = `编辑宏：${m.name}`;
-    btnSaveMacro.textContent = '保存修改';
-    btnRunDraft.textContent = '保存并运行';
     btnCancelEdit.hidden = false;
+    setMacroSavePending(false);
+    setMacroFormStatus('');
     renderDraftSteps();
     macroName.focus();
     macroName.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -969,6 +1014,8 @@
     const id = li.dataset.id;
     const m = S.macros.find((x) => x.id === id);
     if (!m) return;
+    const more = btn.closest('details');
+    if (more) more.open = false;
     if (btn.dataset.mact === 'run') PF.send({ type: 'runMacro', id });
     else if (btn.dataset.mact === 'edit') beginMacroEdit(m);
     else if (btn.dataset.mact === 'dup') PF.send({ type: 'duplicateMacro', id });
@@ -977,6 +1024,19 @@
     else if (btn.dataset.mact === 'del') {
       if (window.confirm(`删除宏「${m.name}」？`)) PF.send({ type: 'deleteMacro', id });
     }
+  });
+
+  macroList.addEventListener('toggle', (e) => {
+    if (!e.target.open) return;
+    $$('.macro-more[open]', macroList).forEach((d) => { if (d !== e.target) d.open = false; });
+    requestAnimationFrame(() => {
+      const menu = e.target.querySelector('.macro-more-menu');
+      if (menu) menu.scrollIntoView({ block: 'nearest' });
+    });
+  }, true);
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('.macro-more')) return;
+    $$('.macro-more[open]', macroList).forEach((d) => { d.open = false; });
   });
 
   btnStopMacro.addEventListener('click', () => {
@@ -1014,11 +1074,14 @@
     stepList.innerHTML = draftSteps.map((st, i) => `<li>
       <span>${i + 1}. ${esc(describeStep(st))}</span>
       <span class="li-actions">
-        <button type="button" data-step="up" data-index="${i}" aria-label="上移步骤" ${i === 0 ? 'disabled' : ''}>↑</button>
-        <button type="button" data-step="down" data-index="${i}" aria-label="下移步骤" ${i === draftSteps.length - 1 ? 'disabled' : ''}>↓</button>
-        <button type="button" data-step="rm" data-index="${i}" aria-label="删除步骤">删除</button>
+        <button type="button" data-step="up" data-index="${i}" aria-label="上移第 ${i + 1} 步" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button type="button" data-step="down" data-index="${i}" aria-label="下移第 ${i + 1} 步" ${i === draftSteps.length - 1 ? 'disabled' : ''}>↓</button>
+        <button type="button" data-step="rm" data-index="${i}" aria-label="删除第 ${i + 1} 步">删除</button>
       </span>
     </li>`).join('');
+    const waitMs = draftSteps.reduce((sum, st) => sum + (Number(st.waitMs) || 0), 0);
+    const waitText = waitMs >= 1000 ? `${Number((waitMs / 1000).toFixed(1))} 秒` : `${waitMs} 毫秒`;
+    macroDraftMeta.textContent = draftSteps.length ? `${draftSteps.length} 步 · 等待共 ${waitText}` : '0 步';
   }
 
   btnAddStep.addEventListener('click', () => {
@@ -1043,16 +1106,51 @@
     renderDraftSteps();
   });
 
+  function failPendingMacroSave(requestId, detail, toastText = '宏未保存，草稿已保留') {
+    if (!pendingMacroSave || pendingMacroSave.requestId !== requestId) return;
+    clearPendingMacroSave();
+    setMacroSavePending(false);
+    setMacroFormStatus(detail, 'error');
+    PF.toast(toastText);
+  }
+
   function submitMacro(run) {
+    if (pendingMacroSave) return;
     const name = macroName.value.trim().slice(0, 30);
-    if (!name) { PF.toast('先给宏起个名字'); macroName.focus(); return; }
-    if (!draftSteps.length) { PF.toast('至少添加一个步骤'); return; }
-    const wasEditing = Boolean(editingMacroId);
+    if (!name) {
+      setMacroFormStatus('先给宏起个名字；已添加的步骤仍在编辑器中', 'error');
+      PF.toast('先给宏起个名字');
+      macroName.focus();
+      return;
+    }
+    if (!draftSteps.length) {
+      setMacroFormStatus('至少添加一个步骤后再保存', 'error');
+      PF.toast('至少添加一个步骤');
+      return;
+    }
+    const requestId = `macro-${Date.now()}-${++macroSaveSeq}`;
     const macro = { name, steps: draftSteps.map((st) => ({ ...st })) };
     if (editingMacroId) macro.id = editingMacroId;
-    PF.send({ type: 'saveMacro', macro, run: Boolean(run) });
-    resetMacroDraft();
-    PF.toast(run ? (wasEditing ? '修改已保存并开始运行' : '已保存并开始运行') : (wasEditing ? '修改已保存' : '已保存'));
+    pendingMacroSave = { requestId, run: Boolean(run), wasEditing: Boolean(editingMacroId) };
+    setMacroSavePending(true, Boolean(run));
+    setMacroFormStatus('正在保存…服务端确认前不会清空当前草稿', 'pending');
+    if (!PF.isSocketOpen()) {
+      failPendingMacroSave(requestId, '连接已断开，宏尚未提交；请重连后再试，当前草稿已保留');
+      return;
+    }
+    try {
+      PF.send({ type: 'saveMacro', macro, run: Boolean(run), clientCommandId: requestId });
+    } catch {
+      failPendingMacroSave(requestId, '提交失败，宏尚未发送；请重试，当前草稿已保留');
+      return;
+    }
+    macroSaveTimer = setTimeout(() => {
+      failPendingMacroSave(
+        requestId,
+        '保存确认超时：请先看宏列表是否已出现，再决定是否重试；当前草稿已保留',
+        '保存状态未确认，草稿已保留',
+      );
+    }, 8000);
   }
   btnSaveMacro.addEventListener('click', () => { btnSaveMacro.blur(); submitMacro(false); });
   btnRunDraft.addEventListener('click', () => { btnRunDraft.blur(); submitMacro(true); });
@@ -1138,6 +1236,21 @@
   PF.onServer = (msg) => {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hello' || msg.type === 'state') { applyState(msg); return; }
+    if (msg.type === 'macroSaveAck') {
+      if (!pendingMacroSave || msg.clientCommandId !== pendingMacroSave.requestId) return;
+      const done = { ...pendingMacroSave };
+      if (!msg.ok) {
+        failPendingMacroSave(done.requestId, msg.detail || '保存失败；当前草稿已保留，请调整后重试');
+        return;
+      }
+      const text = done.run
+        ? (msg.runAccepted ? `${done.wasEditing ? '修改已保存' : '宏已保存'}，开始运行` : '宏已保存；已有宏运行中，本次未自动运行')
+        : (done.wasEditing ? '修改已保存' : '宏已保存');
+      resetMacroDraft();
+      setMacroFormStatus(text, 'success');
+      PF.toast(text);
+      return;
+    }
     if (msg.type === 'pair') {
       S.pairCode = msg.code || S.pairCode;
       S.pairExpiresAt = Number(msg.expiresAt) || 0;

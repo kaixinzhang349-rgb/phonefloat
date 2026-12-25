@@ -329,9 +329,14 @@
                 <button class="btn-ghost" id="btnStopMacro" type="button" hidden>停止宏</button>
               </div>
             </div>
+            <div class="macro-target" id="macroTargetHint" role="status">当前目标：演示设备（Mock）</div>
             <ul class="macro-list" id="macroList"></ul>
             <div class="macro-builder">
-              <div class="builder-title" id="macroBuilderTitle">新建宏（按顺序执行，每步可带等待）</div>
+              <div class="builder-head">
+                <div class="builder-title" id="macroBuilderTitle">新建宏（按顺序执行，每步可带等待）</div>
+                <span class="draft-meta" id="macroDraftMeta">0 步</span>
+              </div>
+              <fieldset class="macro-builder-fields" id="macroFieldset">
               <input class="field" id="macroName" type="text" maxlength="30" placeholder="名称，例如：会议模式 / 下拉刷屏">
               <div class="row wrap">
                 <select class="field select" id="stepAction" aria-label="步骤动作">
@@ -358,6 +363,8 @@
                 <button class="btn-ghost" id="btnRunDraft" type="button">保存并运行</button>
                 <button class="btn-ghost" id="btnCancelEdit" type="button" hidden>取消编辑</button>
               </div>
+              <p class="macro-form-status" id="macroFormStatus" role="status" aria-live="polite"></p>
+              </fieldset>
             </div>
           </section>
         </div>

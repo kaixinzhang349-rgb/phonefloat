@@ -5,6 +5,8 @@
  * 隔离安全：浏览器使用 --remote-debugging-port=0 和私有临时 user-data-dir（DevToolsActivePort），不误连其它 Chrome。
  * 运行：node tools/ui-v2-test.mjs
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { startIsolatedServer, launchChromePage, findChromeBinary } from './test-helpers.mjs';
 
 const TOTAL_MS = 45000;
@@ -75,6 +77,7 @@ async function main() {
     out.modeBadge = $('#modeBadge').textContent;
     out.pairCode = $('#pairCode').textContent;
     out.transport = $('#transportPill').textContent;
+    out.targetHint = $('#macroTargetHint').textContent;
     out.apiTokenShown = $('#apiToken').textContent.startsWith('pf_');
     out.activeTabAutomation = $('.tab.active').dataset.tab === 'automation';
 
@@ -108,6 +111,7 @@ async function main() {
     $('#stepWait').value = '50';
     $('#btnAddStep').click();
     out.draftSteps = $$('#stepList li').length;
+    out.draftMeta = $('#macroDraftMeta').textContent;
     $('#btnRunDraft').click();
     await sleep(1600);
     out.macroSaved = $$('.macro-item').some((li) => li.textContent.includes('UI测试宏'));
@@ -131,6 +135,13 @@ async function main() {
     out.editedActions = edited ? edited.steps.map((s) => s.action).join(',') : '';
     out.editUpdatedNotDuplicated = !((macrosPayload.macros || []).some((m) => m.name === 'UI测试宏')) && Boolean(edited);
     out.editReset = $$('#stepList li').length === 0 && $('#macroName').value === '' && $('#btnCancelEdit').hidden;
+    const editedLi = $$('.macro-item').find((li) => li.textContent.includes('UI测试宏已改'));
+    const directActions = Array.from(editedLi.querySelector(':scope > .li-actions').children);
+    out.compactPrimaryActions = directActions.map((el) => el.tagName === 'BUTTON' ? el.dataset.mact : 'more').join(',');
+    const more = editedLi.querySelector('.macro-more');
+    more.querySelector('summary').click();
+    out.moreMenuActions = more.open ? Array.from(more.querySelectorAll('[data-mact]')).map((b) => b.dataset.mact).join(',') : '';
+    more.open = false;
 
     // 6) 宏停止按钮：10 秒等待无需等满，点击后立即取消并复位
     $('#macroName').value = 'UI停止宏';
@@ -148,9 +159,88 @@ async function main() {
   if (res.exceptionDetails) throw new Error('页面脚本异常：' + (res.exceptionDetails.exception?.description || res.exceptionDetails.text));
   const v = res.result.value;
 
+  // 7) 真实制造配置写入失败：ACK 必须失败、编辑器保留草稿；恢复文件后可再次保存
+  const configPath = path.join(srv.dataDir, 'config.json');
+  const heldConfigPath = configPath + '.ui-test-hold';
+  let failureV;
+  try {
+    fs.renameSync(configPath, heldConfigPath);
+    fs.mkdirSync(configPath);
+    const failureRes = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const $ = (s) => document.querySelector(s);
+        const $$ = (s) => Array.from(document.querySelectorAll(s));
+        const until = async (fn, ms = 5000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await sleep(50); } return false; };
+        const out = {};
+        $('#macroName').value = 'UI失败保护宏';
+        const sel = $('#stepAction');
+        sel.value = 'swipe-up'; sel.dispatchEvent(new Event('change', { bubbles: true }));
+        $('#btnAddStep').click();
+        $('#btnSaveMacro').click();
+        out.disabledDuringSave = $('#macroFieldset').disabled;
+        out.failedAckShown = await until(() => $('#macroFormStatus').classList.contains('error') && !$('#macroFieldset').disabled);
+        out.errorText = $('#macroFormStatus').textContent;
+        out.draftPreserved = $('#macroName').value === 'UI失败保护宏' && $$('#stepList li').length === 1;
+        out.notInMacroList = !$$('.macro-item').some((li) => li.textContent.includes('UI失败保护宏'));
+        return out;
+      })()`,
+      awaitPromise: true, returnByValue: true, userGesture: true,
+    });
+    if (failureRes.exceptionDetails) throw new Error('失败保护页面脚本异常：' + (failureRes.exceptionDetails.exception?.description || failureRes.exceptionDetails.text));
+    failureV = failureRes.result.value;
+  } finally {
+    fs.rmSync(configPath, { recursive: true, force: true });
+    fs.renameSync(heldConfigPath, configPath);
+  }
+
+  const recoveryRes = await send('Runtime.evaluate', {
+    expression: `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const $ = (s) => document.querySelector(s);
+      const $$ = (s) => Array.from(document.querySelectorAll(s));
+      const until = async (fn, ms = 5000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await sleep(50); } return false; };
+      const out = {};
+      $('#btnSaveMacro').click();
+      out.savedAfterRecovery = await until(() => $$('.macro-item').some((li) => li.textContent.includes('UI失败保护宏')) && $('#macroFormStatus').classList.contains('success'));
+      out.draftCleared = $$('#stepList li').length === 0 && $('#macroName').value === '' && !$('#macroFieldset').disabled;
+      out.successText = $('#macroFormStatus').textContent;
+      return out;
+    })()`,
+    awaitPromise: true, returnByValue: true, userGesture: true,
+  });
+  if (recoveryRes.exceptionDetails) throw new Error('恢复保存页面脚本异常：' + (recoveryRes.exceptionDetails.exception?.description || recoveryRes.exceptionDetails.text));
+  const recoveryV = recoveryRes.result.value;
+
+  // 8) 390px 窄屏：宏卡片、编辑器及整页均不应横向溢出
+  let compactV;
+  try {
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    const compactRes = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        await new Promise((r) => setTimeout(r, 150));
+        const card = document.querySelector('#macroList').closest('.card');
+        const builder = document.querySelector('#macroFieldset');
+        return {
+          viewport: innerWidth,
+          pageWidth: document.documentElement.scrollWidth,
+          cardClient: card.clientWidth,
+          cardScroll: card.scrollWidth,
+          builderClient: builder.clientWidth,
+          builderScroll: builder.scrollWidth,
+        };
+      })()`,
+      awaitPromise: true, returnByValue: true,
+    });
+    compactV = compactRes.result.value;
+  } finally {
+    await send('Emulation.clearDeviceMetricsOverride');
+  }
+
   check('自动化页签激活', v.activeTabAutomation === true);
   check('模拟设备上线并显示为当前设备', v.deviceListed === true && v.deviceName === '测试手机' && v.tagActive === true, `${v.deviceName}`);
   check('顶部显示「联网设备」且日志标识正确', v.modeBadge === '联网设备', `${v.modeBadge} / ${v.transport}`);
+  check('宏区域明确显示当前目标手机', (v.targetHint || '').includes('测试手机') && (v.targetHint || '').includes('运行前请确认'), v.targetHint);
   check('配对码轮换后为 6 位新码', /^\d{6}$/.test(v.pairCode || '') && v.pairCode !== PAIR_CODE, v.pairCode);
   check('API token 在接入面板展示', v.apiTokenShown === true);
 
@@ -167,6 +257,7 @@ async function main() {
   check('自动浏览实际产生多次上滑指令', autoSwipes >= 3, `共 ${autoSwipes} 次上滑`);
   check('宏步骤参数联动（选音量时隐藏 X/Y 显示音量）', v.volParamHidden === true);
   check('宏构建器添加两步', v.draftSteps === 2);
+  check('草稿实时显示步骤数与等待总时长', (v.draftMeta || '').includes('2 步') && (v.draftMeta || '').includes('650 毫秒'), v.draftMeta);
   check('宏保存到列表并完成运行', v.macroSaved === true && /空闲/.test(v.macroStatusAfter || ''), `${v.macroStatusAfter}`);
   check('宏触发 setVolume 0 指令', deviceCmds.filter((c) => c.action === 'setVolume' && c.value === 0).length >= 2);
   check('运行后清空草稿', v.draftCleared === true);
@@ -175,7 +266,13 @@ async function main() {
   check('宏步骤可在草稿中上下移动', (v.reorderedDraft || '').startsWith('1. 音量设为 0') && (v.reorderedDraft || '').includes('2. 上滑'), v.reorderedDraft);
   check('宏编辑保存为原宏更新且步骤顺序已持久化', v.editSaved === true && v.editUpdatedNotDuplicated === true && v.editedActions === 'setVolume,swipe', v.editedActions);
   check('保存修改后编辑器恢复新建状态', v.editReset === true);
+  check('宏主操作精简且更多菜单保留全部低频操作', v.compactPrimaryActions === 'run,edit,more' && v.moreMenuActions === 'up,down,dup,del', `${v.compactPrimaryActions} / ${v.moreMenuActions}`);
   check('运行中显示停止宏按钮且点击后立即停止', v.stopButtonShown === true && v.stopButtonWorked === true);
+  check('保存期间锁定编辑器，真实写入失败时保留草稿且不产生宏', failureV.disabledDuringSave === true && failureV.failedAckShown === true
+    && failureV.draftPreserved === true && failureV.notInMacroList === true && (failureV.errorText || '').includes('草稿已保留'), failureV.errorText);
+  check('配置恢复后可复用原草稿成功保存', recoveryV.savedAfterRecovery === true && recoveryV.draftCleared === true, recoveryV.successText);
+  check('390px 窄屏无页面、宏卡片或编辑器横向溢出', compactV.viewport === 390 && compactV.pageWidth <= 391
+    && compactV.cardScroll <= compactV.cardClient + 1 && compactV.builderScroll <= compactV.builderClient + 1, JSON.stringify(compactV));
   check('浏览器控制台零报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '));
 
   console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);

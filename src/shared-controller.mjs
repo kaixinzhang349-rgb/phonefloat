@@ -1112,26 +1112,42 @@ export function createSharedController(options = {}) {
       case 'saveMacro': {
         const incoming = msg.macro || {};
         const id = String(incoming.id || '');
+        const clientCommandId = String(msg.clientCommandId || '').slice(0, 80);
+        const runRequested = Boolean(msg.run);
         const existing = config.macros.find((x) => x.id === id);
-        if (existing && !existing.builtin) {
-          const clean = sanitizeMacro(incoming, existing.id);
-          if (!clean) { logEvent('保存宏失败：没有有效步骤', 'error'); return; }
-          Object.assign(existing, clean);
-          await configStore.save();
-          broadcastToBrowsers({ type: 'macros', macros: config.macros });
-          broadcastState();
-          logEvent(`宏已更新：${existing.name}`);
-          if (msg.run) await runMacroById(existing.id, client);
-        } else {
-          const clean = sanitizeMacro(incoming, 'm_' + rand(3));
-          if (!clean) { logEvent('保存宏失败：没有有效步骤', 'error'); return; }
-          config.macros.push(clean);
-          await configStore.save();
-          broadcastToBrowsers({ type: 'macros', macros: config.macros });
-          broadcastState();
-          logEvent(`宏已保存：${clean.name}`);
-          if (msg.run) await runMacroById(clean.id, client);
+        const isUpdate = Boolean(existing && !existing.builtin);
+        const target = isUpdate ? existing : { id: 'm_' + rand(3) };
+        const clean = sanitizeMacro(incoming, target.id);
+        if (!clean) {
+          const detail = '宏至少需要一个有效步骤；请补充步骤后再保存';
+          client.sendJson({ type: 'macroSaveAck', ok: false, clientCommandId, runRequested, errorCode: 'INVALID_STEPS', detail });
+          logEvent('保存宏失败：没有有效步骤', 'error');
+          return;
         }
+
+        const previous = isUpdate ? JSON.parse(JSON.stringify(target)) : null;
+        if (isUpdate) Object.assign(target, clean);
+        else config.macros.push(clean);
+        const saved = await configStore.save();
+        const savedMacro = isUpdate ? target : clean;
+        if (!saved) {
+          if (isUpdate) Object.assign(target, previous);
+          else {
+            const idx = config.macros.indexOf(savedMacro);
+            if (idx >= 0) config.macros.splice(idx, 1);
+          }
+          const detail = '保存失败：配置写入未成功，请检查磁盘空间或权限后重试；当前草稿已保留';
+          client.sendJson({ type: 'macroSaveAck', ok: false, clientCommandId, runRequested, errorCode: 'PERSIST_FAILED', detail });
+          logEvent(`宏保存失败，已回滚内存修改：${savedMacro.name}`, 'error');
+          return;
+        }
+
+        broadcastToBrowsers({ type: 'macros', macros: config.macros });
+        broadcastState();
+        logEvent(`宏已${isUpdate ? '更新' : '保存'}：${savedMacro.name}`);
+        const runAccepted = runRequested && !macroRun.running;
+        client.sendJson({ type: 'macroSaveAck', ok: true, clientCommandId, id: savedMacro.id, runRequested, runAccepted });
+        if (runRequested) await runMacroById(savedMacro.id, client);
         return;
       }
       case 'duplicateMacro': {
