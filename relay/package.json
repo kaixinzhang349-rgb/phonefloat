@@ -1,0 +1,14 @@
+{
+  "name": "phonefloat-relay-isolated",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated PhoneFloat Relay server (AP-5a). Only allowed in local isolated testing on 127.0.0.1; never deployed from this workspace.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  }
+}
