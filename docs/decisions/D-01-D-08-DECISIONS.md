@@ -34,6 +34,8 @@
 
 **批准提前实现清单 → B 落地映射**：
 
+> **2026-12-25 维护轮补充说明（不放宽 D-03 服务端判定）**：`canIssueWsTicket` 服务端规则保持原样（`x-api-token`/Bearer 头通过，或回环对端 + 非 cross-site + 同源 Origin/SFS 引导），跨站 403 与一次性 ticket 单次消费全部不变。原 `web/app.js` 在非回环管理绑定（如 `HOST=192.168.x.x`）下访问 `/api/ws-ticket` 得 403 后每 2.5s 无限重试导致管理页永远连不上 `/ws`；现已改为遇 401/403 停止空转并显示管理员登录卡片（提示从本机 `data/config.json` 读取 `apiToken` 粘贴验证），由 `app.js` 携带 `x-api-token` 头调原接口换一次性 ticket 后再连 `/ws?ticket=`（token 仅存当前标签页 `sessionStorage`/内存）。局域网无 token 访客仍 100% 被 403 拦截（`broker-qr-ui-test.mjs` SHARE-7a/7b 真实非回环无头 Chrome 验证）。
+
 | 批准项 | B 阶段实现位置 | 验证测试 |
 |---|---|---|
 | `/ws` 认证 | 升级握手时校验凭据：`Authorization: Bearer <apiToken>`、`x-api-token` 头，或一次性短时 ticket（`POST /api/ws-ticket` 签发，30s TTL，单次消费后即作废）；无凭据返回 HTTP 401 拒绝升级 | `tools/b-guard-test.mjs`：无凭据 401、有效 ticket 连入、二次使用同一 ticket 被拒 |

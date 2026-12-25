@@ -21,16 +21,22 @@ Best-effort acknowledgement within 72 hours.
 PhoneFloat is a **single-user, self-hosted** tool. Its management surface is intentionally
 minimal and **not multi-tenant**.
 
-1. **Management surface stays on loopback.** By default `127.0.0.1:5173` serves the
+1. **Management surface stays on loopback by default.** By default `127.0.0.1:5173` serves the
    management plane. `/api/*` management endpoints require the API token
    (`x-api-token` or Bearer); `/ws` requires a one-time short-lived ticket (from
    `POST /api/ws-ticket`) or the API token header, plus same-origin `Origin` check
-   for browser origins. The static page `/` itself has no login page — **still never
-   expose `/`, `/ws` or management `/api/*` to the public internet or an untrusted LAN.**
-   For LAN phone pairing (`Local Direct` prep), use the separate **device-plane listener**
+   for browser origins. Passwordless browser bootstrap of `/api/ws-ticket` (loopback peer +
+   same-origin `Origin`/`Sec-Fetch-Site` + not `cross-site`) is restricted to **loopback socket peers only**
+   (D-03): on a non-loopback management bind (e.g. `HOST=192.168.x.x`) a browser without `apiToken` still gets
+   HTTP 403 and cannot open `/ws`; `web/app.js` then shows an admin prompt asking for `apiToken` (read locally
+   from `data/config.json`, kept only in that tab's `sessionStorage` and memory, never in `localStorage` or URLs).
+   The static page `/` itself has no login page — **never expose `/`, `/ws` or management `/api/*` to the public internet.**
+   For LAN phone pairing without exposing the management UI to the LAN, use the separate **device-plane listener**
    (`DEVICE_HOST` = specific local RFC1918 NIC IPv4, `DEVICE_PORT`): it never binds
    `0.0.0.0`, refuses to start on non-local/public IPs, and serves **only**
-   `POST /api/pair`, `/device` and a minimal `GET /health` (`/ws` and management APIs are rejected).
+   `GET /health`, `POST /api/pair` and `/device` (plus `POST /api/pair/broker/begin`, `POST /api/pair/broker/confirm`
+   and `POST /api/relay-ticket` only when `PAIR_BROKER_HTTP=1`). `/`, `/connect.html`, `/ws` and management APIs
+   on the device plane return 403 — by design.
 2. **Public ingress must whitelist exactly two paths:** `POST /api/pair` and the
    WebSocket `/device` (plus its TLS handshake). The sample `deploy/nginx-phonefloat.conf`
    returns `403` for everything else. When using frp, set `proxyBindAddr = "127.0.0.1"`
@@ -44,8 +50,9 @@ minimal and **not multi-tenant**.
    only — it never expires and bypasses rotation, so never use it in production.
 4. **Tokens**:
    - Device tokens (`pfd_…`, 24 random bytes) are stored **only as SHA-256 hashes** in
-     `data/config.json`; the raw token exists only on the paired phone and in transit
-     over TLS. Removing a device in the console invalidates its token immediately
+     `data/config.json`; the raw token exists on the paired phone and in transit over
+     TLS (or, only when the user explicitly confirms the private-LAN HTTP risk dialog,
+     over trusted RFC1918 Wi-Fi cleartext — see rule 5). Removing a device in the console invalidates its token immediately
      (subsequent `/device` handshakes return HTTP 401). New Android builds prefer
      `Authorization: Bearer` over `/device` so tokens do not appear in URL query logs;
      `?token=` remains supported for legacy clients.
@@ -59,10 +66,31 @@ minimal and **not multi-tenant**.
    real certificate (e.g. Let's Encrypt). The relay/VPS and reverse proxy can see
    plaintext after TLS termination. If that is unacceptable, use a private overlay
    (Tailscale / WireGuard) instead of a public VPS/relay.
+   - **Approved RFC1918 private-LAN HTTP exception (user decision 2026-12-25, wired end-to-end in maintenance)**:
+     home/office Wi-Fi normally has no TLS certificate, so explicitly approved private-LAN cleartext is narrowly scoped:
+     - Android side: `http://` is allowed only for loopback (`127.0.0.1`, `localhost`, `::1`) or strict **RFC1918 IPv4
+       literals** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, no leading zeros, no domains, no userinfo/query/fragment,
+       port ≠ 0) in V1 `startPair`, V2 `startBrokerPair` and `connectDirect`. Public IPs and any hostname `http://` stay
+       hard-blocked. Every private-LAN HTTP pairing path (QR/deep link, share-text/clipboard paste, manual pair button)
+       shows a confirmation dialog with a plaintext sniffing/tampering risk warning before any network request or prefs write.
+       Pure `BrokerPairPayloadParser.parse(query, now, releaseBuild)` still defaults `allowPrivateLanHttp=false`.
+     - Server side: `isTransportSecureForBroker` (TLS or loopback with exact trusted proxy `x-forwarded-proto: https` rules)
+       is unchanged. B1/P1/P2/R1 additionally accept cleartext **only** when TCP `socket.remoteAddress` AND `socket.localAddress`
+       are both RFC1918 IPv4 **and no proxy/forwarding headers** (`x-forwarded-proto`, `x-forwarded-for`, `x-real-ip`,
+       `forwarded`) are present — so public IPs, CGNAT, link-local, NAT-hairpin traffic to a public local IP and LAN reverse
+       proxies forwarding cleartext all still get `403 HTTPS_REQUIRED`. V1 `/api/pair` and `/device` WS already accept LAN
+       cleartext (the latter still requires a valid device token; V1 exposes the pairing code/token on the LAN, V2 uses an
+       ECDH envelope for token delivery but cleartext HTTP still permits active on-path MITM on an untrusted Wi-Fi).
+     - **CI debug APK signature**: `release-apk.yml` signs with a public, repository-pinned debug keystore
+       (`android/ci/debug.keystore`, standard public debug passwords) so CI releases from `v0.2.5` onward overwrite-install
+       each other. Because the key is public, it provides version-to-version consistency only, not publisher authenticity;
+       `v0.2.3`/`v0.2.4` used per-runner random keys and require one-time uninstall before installing `v0.2.5+`.
 6. **Phone app**: Android's AccessibilityService is powerful by design. This app only
    implements a fixed allowlist of actions (swipe, tap, back, home, volume) with
-   `canRetrieveWindowContent=false`; it does not take screenshots, read notifications,
-   read the clipboard or upload data. Only install an APK you built from this source
+   `canRetrieveWindowContent=false`; it does not take screenshots or upload personal data.
+   **Clipboard**: it never reads the clipboard in the background; it reads the primary clip
+   only once inside the explicit click handler when the user taps「从剪贴板粘贴并一键配对」,
+   parses it locally on the phone, and still requires the confirmation dialog before pairing. Only install an APK you built from this source
    (or one you trust). Android 13+ sideloading requires enabling "Allow restricted
    settings" for the accessibility toggle.
 7. **Denial of service**: local Node runs in a single process. HTTP JSON bodies are

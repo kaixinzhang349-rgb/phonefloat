@@ -4,15 +4,17 @@
 
 > 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议） · **[给电脑 AI 一键部署：复制话术/丢链接（豆包工作、WorkBuddy）](docs/AI-SETUP-PROMPT.md)**
 
-**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths, protocols and the U2 scene layer are tested with isolated automated suites (`npm run test:all`, 204 assertions in the isolated dev workspace); the Android client compiles with an isolated JDK 17 / AGP 8.5.2 / SDK 34 toolchain (`assembleDebug`) and passes pure-JVM unit tests (`DedupeCoreTest`, 11/11), but has **not** been installed on or device-tested against a real phone in this isolated workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**14 Node test scripts, 504 assertions, 0 FAIL**, including real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.5` onward share one certificate and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
 ## 新手一键链接配置与 AI 助手分享（v0.2.4）
 
 不需要手抄 IP 或研究端口参数，按下面三步就能把同事或新手的手机配好：
 
 1. **电脑端生成分享**：打开电脑工作台网页 →「设备」标签页 → 找到绿色边框的 **「一键分享给同事 / 新手（点链接就能配）」** 卡片：
-   - 「手机访问本服务的地址」下拉框会自动优先推荐电脑的 **Wi-Fi 局域网 IP（`192.168.x.x` 优先，避开 `127.0.0.1`、Hyper-V 虚拟网卡与 `169.254` 链路本地地址）**，也可手动切换或填公网 `publicUrl`。
-   - 配对方式跟随页面上方「二维码模式」：默认「传统 6 位码」分享限时 6 位码；切到「V2 安全配对」则分享一次性加密参数（链接参数放在 URL `#` 后面，**不会作为 HTTP 请求发给服务器，也不会进 Nginx/服务器访问日志**）。
+   - 「手机访问本服务的地址」下拉框按**服务端真实绑定面**生成候选（由 `/ws` 下发的 `bindHost`/`bindPort`/`deviceBindHost`/`devicePort` 计算，绝不伪造未监听网卡 IP 的同端口死链接）：
+     - 若配置了独立设备面 `DEVICE_HOST`（推荐安全拓扑），会自动优先选中真实「设备面直连端口」地址；若管理面直接绑定局域网地址（如 `HOST=192.168.x.x`），会自动选中该绑定地址并优先推荐 `192.168.x.x`（避开 Hyper-V `172.x` 虚拟网卡与 `169.254` 链路本地地址）；若管理面只绑 `127.0.0.1` 且未配 `DEVICE_HOST`，则只显示真实回环地址并给出橙色警告，不再给你连不上的假局域网链接。也可手动切换下拉框候选或先在「接入」页配置 `publicUrl`。
+   - 配对方式跟随页面上方「二维码模式」：默认「传统 6 位码」（V1，**无需开任何环境变量开关**）分享限时 6 位码；切到「V2 安全配对」则分享一次性加密参数（需服务端启动时开启 `PAIR_BROKER_HTTP=1`，否则 B1 不挂载、页面会提示开启；链接参数放在 URL `#` 后面，**不会作为 HTTP 请求发给服务器，也不会进 Nginx/服务器访问日志**）。
+   - **注意选中「设备面直连端口」候选时的复制行为**：D-07 规定独立设备面端口只开放 `/health`、`POST /api/pair`、`/device`（及开 `PAIR_BROKER_HTTP=1` 后的 P1/P2/R1），**不开放 `/connect.html` 网页（返回 403 属正常安全策略）**。因此设备面候选被选中时，「复制手机一键配对链接」与「复制给豆包 / WorkBuddy 的配置文案」都会复制**配对文字**（含服务器地址、配对码/参数 JSON 与 `phonefloat://` 直达链接，绝不生成 403 的引导网页链接），发到手机后复制进 APP「从剪贴板粘贴并一键配对」即可；「预览新手引导页」则从本机管理页 origin 拉取引导页做预览。选中管理面候选时行为不变，复制的是 `http://<管理地址>/connect.html#...` 引导链接。
 2. **任选一种方式发给同事**：
    - **直接发链接**：点「复制手机一键配对链接」，把链接粘到微信/QQ 发给同事。同事手机用浏览器打开 `<服务器>/connect.html#...`，就是大字三步引导页：① 下载 APP → ② 点大按钮「打开 APP 自动填入并确认配对」（通过系统已内置的 `phonefloat://pair` deep link 唤起 APP，弹出确认框）→ ③ 开启「PhoneFloat 手机端」无障碍。若链接点不开，页面上也有「复制这段配对文字」和 6 位码大图、二维码兜底。
    - **整段丢给 AI（豆包 / WorkBuddy 等）**：点「复制给豆包 / WorkBuddy 的配置文案」，整段发给同事或直接发给 AI。文案里包含新手三步、引导链接、`phonefloat://` 直达链接、**参数 JSON** 与给 AI 的操作建议（含 `/health` 只读连通性检查与禁止改公网明文的安全约束）。**文案绝不包含长期管理密码（`apiToken`）或长期设备令牌（`pfd_`）**，只有限时配对凭据。
@@ -23,15 +25,34 @@
    - 或把文字粘贴进输入框后点 **「识别上方已粘贴的内容」**。
    内置纯 Kotlin `ShareLinkPairParser` 可从混杂文字中自动跳过 APK 下载链接等非配对网址，提取 `phonefloat://pair` 链接、`connect.html#...` 链接或「服务器地址 / 配对码」分行文本，严格拒绝重复参数、非法编码与未知版本。**解析成功绝不自动连接，一律弹确认框由本人拍板**（私网 HTTP 额外显示明文风险警告；取消或失败不改动原有绑定）。
 
-### 局域网私网 HTTP 受控放开说明（用户 2026-12-25 明确批准的安全策略调整）
+### 局域网私网 HTTP 受控放开说明（用户 2026-12-25 明确批准的安全策略调整；2026-12-25 维护轮补齐服务端与 APP 二次门禁）
 
 - **调整前（v3 严格默认）**：APP 配对与直连只允许 HTTPS 或回环 `http://`（`127.0.0.1`/`localhost`），非回环 `http://192.168.x.x` 会被硬拒——这导致普通家庭/办公室 Wi-Fi（无 HTTPS 证书）新手扫码/点链接无法直接连上。
-- **调整后（仅 App 实际配对入口显式启用 `allowPrivateLanHttp=true`）**：
-  - 额外允许 **RFC1918 私网 IPv4 字面量** 的 `http://`：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`（仅 IP 数字字面量，**域名一律不享受 HTTP 例外**以防 DNS 重绑定；拒绝前导零 `010.x`、十六进制、十进制整数 IP 等变形写法）。
-  - **公网 IP 与任何公网域名的明文 `http://` 仍然硬拒**（`connectDirect` 与 `startPair` 双重门禁）。
+- **APP 端受控放开（仅用户主动触发配对/确认连接的路径显式启用 `allowPrivateLanHttp=true`）**：
+  - 额外允许 **RFC1918 私网 IPv4 字面量** 的 `http://`：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`（仅 IP 数字字面量，**域名一律不享受 HTTP 例外**以防 DNS 重绑定；拒绝前导零 `010.x`、十六进制、十进制整数 IP 等变形写法，端口不得为 0）。
+  - **公网 IP 与任何公网域名的明文 `http://` 仍然硬拒**：`startPair`（V1）、`startBrokerPair`（V2 发 P1 前复核）与 `PhoneConnectionService.connectDirect`（WS 直连）三处全部走同一 `LanSecurityPolicy` 门禁（此前 `startBrokerPair` 内部残留旧双参严格检查已在维护轮修复）。
   - 纯函数 `BrokerPairPayloadParser.parse(query, now, releaseBuild)` 三参数默认入口仍保持 `allowPrivateLanHttp=false` 严格默认，单元测试中原严格拒绝断言原样保留。
-  - 私网明文配对必经**明文风险确认弹窗**（手动输入地址点「配对并连接」也会先弹确认框，不绕过确认）；V1 `/api/pair` 在局域网明文下会提示令牌在 Wi-Fi 内未加密，请仅在自家/可信办公 Wi-Fi 使用。
-- **让手机跨机能访问到电脑的注意点**：本服务管理面 `HOST` 默认绑定 `127.0.0.1`（仅本机可访问）。若服务只监听 `127.0.0.1`，分享卡片会橙色提醒：要让手机通过 Wi-Fi 访问 `http://192.168.x.x:端口`，需用局域网地址绑定启动（例如在 Windows PowerShell 中 `$env:HOST="192.168.10.6"; node server.mjs`，把 IP 换成你电脑实际的 `192.168.x.x`；不建议为图省事绑 `0.0.0.0` 暴露到所有网卡）。绑定到局域网后管理页有 `apiToken`、WS 一次性票据与 Origin 同源护栏保护，但**公网反代仍严禁放行 `/`、`/ws`、B1/B2**，公网只放设备必需的 `/api/pair`、`/device`（及按需 P1/P2/R1）。
+  - 私网明文配对必经**明文风险确认弹窗**（V1、V2、手动输入地址点「配对并连接」都会先弹确认框并附「局域网明文风险提示」，不绕过确认）；取消或失败不覆盖旧绑定。
+- **服务端传输门禁配套（2026-12-25 维护轮跨层修复）**：
+  - 纯 HTTPS/回环判定函数 `isTransportSecureForBroker` 逻辑**完全不变**；B1（`/api/pair/broker/create`）/P1/P2/R1 实际调用改为 `isPairHttpTransportAllowed(req)` = 原 `isTransportSecureForBroker(req)` **或** `isDirectPrivateLanCleartext(req)`。
+  - `isDirectPrivateLanCleartext` 只在同时满足以下全部条件时放行明文：**TCP 对端源 IP（`socket.remoteAddress`）与本机接收目的 IP（`socket.localAddress`）都是严格 RFC1918 私网 IPv4**（支持 `::ffff:` 前缀规范化），且请求**不含任何代理/转发头**（`X-Forwarded-Proto`、`X-Forwarded-For`、`X-Real-IP`、`Forwarded` 出现任意一个即拒）。这样公网 IP、CGNAT、169.254、经 NAT 回流到本机公网地址的连接、以及局域网反向代理转发来的明文流量**仍然一律 403 `HTTPS_REQUIRED`**（固定 3 键响应，提前拒绝分支会先 `req.resume()` 防 TCP RST）。V1 `/api/pair` 与 `/device` WS 升级本就允许局域网明文（`/device` 仍强制校验设备 token）。
+- **让手机跨机连上电脑的两种局域网启动方式（按需求二选一）**：
+  - **方式 A（推荐安全拓扑：管理页不暴露到局域网、本机免登录）**：保持默认 `HOST=127.0.0.1` 不变，额外绑定独立设备面到电脑私网 IP（可固定设备端口，避免重启随机变）。Windows PowerShell 示例（`192.168.10.6` 换成你电脑实际 Wi-Fi IP）：
+    ```powershell
+    $env:HOST='127.0.0.1'; $env:DEVICE_HOST='192.168.10.6'; $env:DEVICE_PORT='5180'
+    node server.mjs
+    # 启动日志 PF_READY {"port":5173,"devicePort":5180}；本机浏览器打开 http://127.0.0.1:5173/
+    ```
+    本机浏览器免登录打开管理页 →「设备」页分享卡片会自动选中「设备面直连端口 `http://192.168.10.6:5180`」→ 复制配对文字发到手机 → 手机 APP 点「从剪贴板粘贴并一键配对」确认即可（也可用 APP 扫码/手动填）。**设备面端口不提供 `/connect.html` 网页，手机直接开设备面端口的 `/connect.html` 返回 403 是正常的。**
+  - **方式 B（希望手机直接点 `connect.html` 网页引导链接）**：把管理面绑到电脑私网 IP，并在 Windows 防火墙弹窗只勾「专用网络」（不建议为省事绑 `0.0.0.0`）：
+    ```powershell
+    $env:HOST='192.168.10.6'; node server.mjs
+    ```
+    - 本机管理页访问 `http://192.168.10.6:5173/`（注意此绑定下服务**不监听 127.0.0.1**，健康检查也要请求 `http://192.168.10.6:5173/health` 而不是 `127.0.0.1`）。
+    - 首次打开网页时因 D-03 规则（非回环来源不能免 token 签 `/api/ws-ticket`，否则同 Wi-Fi 陌生人打开 `/` 就能白拿控制台权限）会弹出**「需要管理令牌（apiToken）连接工作台」**卡片：从本机 `data/config.json` 复制 `apiToken`（`pf_` 开头）粘贴进去即可换一次性 ticket 连上 `/ws`（token 只保存在当前标签页 `sessionStorage` 与内存，不写 `localStorage`，标签页关闭即清；若绑的是 `HOST=0.0.0.0`，本机用 `http://127.0.0.1:5173/` 打开则直接走回环免 token 引导）。局域网陌生人没有 `apiToken` 依然连不上 WS、调不动 `/api/*`。
+    - 登录连上后分享卡片复制 `http://192.168.10.6:5173/connect.html#...` 发给手机浏览器打开即可（若启用了 V2 模式，需启动时加 `$env:PAIR_BROKER_HTTP='1'`）。
+    - 非 HTTPS 局域网页面不是浏览器 Secure Context，`navigator.clipboard` 不可用，网页 `copyText()` 会自动回退 `execCommand('copy')` 复制（已用真实无头 Chrome 在非回环 HTTP 页面实测通过）。
+  - 无论哪种方式，**公网反代仍严禁放行 `/`、`/ws`、B1/B2**，公网只放设备必需的 `/api/pair`、`/device`（及按需 P1/P2/R1，公网明文仍被 `HTTPS_REQUIRED` 拒绝）。完整电脑 AI 部署话术见 [docs/AI-SETUP-PROMPT.md](docs/AI-SETUP-PROMPT.md)。
 - **同一 Wi-Fi 免外网下载 APK（可选）**：把 APK 复制到程序 `web/` 目录并命名为 `phonefloat.apk`（静态服务器会返回 `application/octet-stream`），然后把分享卡片里「APK 下载地址」改成 `http://<电脑局域网IP>:<端口>/phonefloat.apk`，引导页的下载按钮就会直接从这台电脑下载 APK，无需访问 GitHub。注意跨签名覆盖安装限制见下节。
 
 ## GitHub 仓库、APP 检查更新与一键发版（v0.2.3+ / AP-6a）
@@ -45,17 +66,20 @@
 
 ### 如何发布一个新版本给所有 APP 用户更新
 
-1. 在 GitHub 仓库按 `git tag v0.2.4` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.4`）：
+1. 在 GitHub 仓库按 `git tag v0.2.5` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.5`）：
 
    ```bash
-   git tag v0.2.4
-   git push origin v0.2.4
+   git tag v0.2.5
+   git push origin v0.2.5
    ```
 
-2. `release-apk.yml` 会自动：对齐 CI 内构建的 `versionName` 为标签版本（并计算单调递增 `versionCode`，避免安装后误判仍在旧版）→ 跑全部 Android JVM 单元测试（测试不过不发版）→ 构建 APK → 创建 GitHub Release、上传 `phonefloat-<tag>.apk` 并自动生成更新日志。
-3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现新版本（如 `v0.2.4`），查看更新日志并一键下载安装。
+2. `release-apk.yml` 会自动：把仓库内公开的固定测试 keystore（[`android/ci/debug.keystore`](android/ci/README.md)）复制覆盖到各默认/已配置的 `debug.keystore` 路径（**不修改** `ANDROID_USER_HOME`/`ANDROID_SDK_HOME` 环境变量值，避免 AGP 路径冲突异常）→ 对齐 CI 内构建的 `versionName` 为标签版本（并计算单调递增 `versionCode`，避免安装后误判仍在旧版）→ 跑全部 Android JVM 单元测试（测试不过不发版）→ 构建 APK → 创建 GitHub Release、上传 `phonefloat-<tag>.apk` 并自动生成更新日志。
+3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现新版本（如 `v0.2.5`），查看更新日志并一键下载安装。
 4. 标签名带 `-` 后缀（如 `v0.3.0-beta.1`）时工作流会自动将其发布为 GitHub **prerelease**，默认关闭预发布的用户不会被打扰。
-5. **签名与覆盖安装说明**：当前自动工作流产物为 **debug 签名** APK（便于零密钥自动发版与内测）。若后续改为自有正式签名 APK，**更换签名证书的首次升级需要用户先卸载旧包再安装新包**（Android 不允许跨签名覆盖安装）；签名密钥请使用 GitHub 加密 Secrets 管理，不要提交进仓库。
+5. **签名与覆盖安装说明（2026-12-25 重要修复）**：此前 `release-apk.yml` 直接用 runner 默认 `~/.android/debug.keystore`，实测 `v0.2.3`（证书 SHA-256 `5d1ddb6b…`）与 `v0.2.4`（`a2b96db4…`）签名证书**不同**（每次 runner 随机生成），导致 APP 下载新包后无法覆盖安装、只能卸载重装。现已改为固定使用仓库内公开的 CI 测试 keystore，并用两次独立随机 runner keystore 实验验证固定后产物证书完全一致：
+   - **自 `v0.2.5` 起的 CI 发版之间证书固定，可直接覆盖升级**（Android 允许同证书 `versionCode` 递增覆盖安装）。
+   - **`v0.2.3`/`v0.2.4` 升到 `v0.2.5+` 仍需一次性卸载旧包再安装**（那两次临时私钥已随 runner 销毁，无法找回；卸载会清掉配对与无障碍授权，重装后需重配）。
+   - 该公开 debug keystore 使用 Android 公开口令（`android`/`androiddebugkey`），任何人都能签出同证书包，**仅供自托管内测版本保持一致性，不是生产身份防伪签名**。若后续改用自有正式签名 APK，首次切换同样需要卸载重装；正式密钥请用 GitHub Secrets 管理，绝不提交进仓库。
 
 ### 新版安全配对（AP-6a）环境开关与公网放行白名单
 
@@ -65,7 +89,7 @@
   - `RELAY_PUBLIC_URL`：**手机端 R1 唯一 `relayUrl` 来源**（如 `wss://relay.example.com/relay`；非回环必须 `wss://`，路径 `/relay`、无 query/hash/userinfo）。未配置或非法时 R1 返回 `503 RELAY_NOT_CONFIGURED` 且 **0 签票**；手机端绝不从 `serverUrl` 推导 Relay 地址。
   - `INTERNAL_BROKER_SECRET`：可选 ≥32 字符随机串，仅用于同机跨进程内部验票 RPC（`127.0.0.1` 随机端口），**不打印日志、不写入 config**；跨公网 VPS Relay 到家庭 NAT 后 Broker 的在线验票未实现，明确标 `BLOCKED-B`（受 AP-6c 冻结）。
 - 网页二维码默认仍为旧 `legacy` 6 位码（96 个旧 DOM ID 全保留）；在「设备」页把「二维码模式」切到 **V2 安全配对** 后，用 `x-api-token` 调管理端 B1 生成一次性 V2 URI（secret 只存页面闭包内存，不进 `localStorage`、不进 `S.pairCode`、不广播），手机扫后弹确认框，begin → confirm → ECDH(P-256)+HKDF-SHA256(35B info)+AES-256-GCM 解出 `pfd_` token。
-- **公网反代白名单铁律（切勿放宽）**：即使启用 V2，公网也只允许手机端必需的 `POST /api/pair`、`/device`（以及按需的 `POST /api/pair/broker/begin`、`POST /api/pair/broker/confirm`、`POST /api/relay-ticket`）。**严禁**把管理端 `B1 /api/pair/broker/create`、`B2 /api/pair/broker/inspect`、`x-api-token` 或网页 `/`、`/ws` 暴露到公网；非回环 P1/P2/R1 强制要求 HTTPS/WSS（`HTTPS_REQUIRED`）。
+- **公网反代白名单铁律（切勿放宽）**：即使启用 V2，公网也只允许手机端必需的 `POST /api/pair`、`/device`（以及按需的 `POST /api/pair/broker/begin`、`POST /api/pair/broker/confirm`、`POST /api/relay-ticket`）。**严禁**把管理端 `B1 /api/pair/broker/create`、`B2 /api/pair/broker/inspect`、`x-api-token` 或网页 `/`、`/ws` 暴露到公网；公网/非私网明文、带代理转发头的明文或 NAT 回流到本机公网 IP 的 P1/P2/R1/B1 请求一律强制 `403 HTTPS_REQUIRED`（仅回环、HTTPS 及用户批准且满足严格直连条件的 RFC1918 私网明文例外放行，见上节）。
 - 撤销与 WAL 安全闭环：`revocations.jsonl` 只存 token 哈希并 fsync，启动时**在监听任何端口前同步恢复**，损坏行/半行写入宁可拒绝启动也不让已撤销设备复活；写盘失败进入 `securityDegraded`（暂停新配对、不中断既有正常设备指令并周期自动重试）。
 
 ## 和其他项目的关系（不是什么“新发明”，是一套取舍）
@@ -182,7 +206,9 @@ docker compose logs -f phonefloat
 - `docker-compose.yml` 端口映射固定为 `127.0.0.1:5173:5173`，**不要**改成 `0.0.0.0` 暴露到办公局域网/公网。
 - `deploy/frps.toml`、`deploy/frpc.toml`、`deploy/nginx-phonefloat.conf` 是跨网入口模板：frps 必须 `proxyBindAddr="127.0.0.1"` + `auth.token`，Nginx 只放行 `POST /api/pair` 与 `/device`（其余 403），TLS 证书用 Let's Encrypt 等自备。
 - 免服务器替代：Tailscale / ZeroTier 组网（手机与电脑加入同一虚拟网，App 地址填电脑虚拟 IP 的 `http://…:5173`，需要电脑可装客户端）。
-- CI 在 `.github/workflows/ci.yml`：Ubuntu + Node 22 跑 `device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`（`PORT=0` 随机回环端口 + 临时 `DATA_DIR`）；Android 构建暂未纳入 CI 门禁（缺仓库内 Gradle wrapper，需配置 JDK 17 / SDK 工具链后单独补充）。
+- CI 在 `.github/workflows/ci.yml`（每次 push / PR 触发），含两个独立并行门禁 job：
+  - `node-tests`（Ubuntu + Node 22）：显式跑完全部 **14 个 Node 测试脚本**（`device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`、scene 三件套、`pairing-broker-test`、`relay-test`、`broker-http-test`、`broker-qr-ui-test`、`android-wiring-static-test`、`media-integration-test`、`ap5-integration-test`；checkout `fetch-depth: 0` 供基线 `git show` 断言使用；无头 Chrome 在 Linux 带 `--no-sandbox`/`--disable-dev-shm-usage`）。
+  - `android-tests`（Ubuntu + JDK 17 Temurin + Gradle 8.9 + SDK 34）：执行 `gradle --no-daemon --console=plain assembleDebug testDebugUnitTest`，**Android 编译与 JVM 单测已正式纳入 CI 门禁**。
 
 ## 自动化规则与协议
 
@@ -203,22 +229,29 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
   -d '{"action":"swipe","dir":"up"}'
 ```
 
-## 测试与当前状态
+## 测试与当前状态（2026-12-25 维护轮实测）
 
-| 命令 | 覆盖 | 最近结果（2026-12-24） |
+| 命令（均在 `npm run test:all` 中顺序执行） | 覆盖 | 最近结果 |
 | --- | --- | --- |
-| `node tools/device-test.mjs` | 自隔离服务（`PORT=0` + 临时 `DATA_DIR`）+ 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、D-04 不抢占与显式双向选择、指令/ack、音量、宏、自动浏览（含点赞策略）、宏复制/排序、HTTP API 扩展、锁定目标离线 `OFFLINE`、持久化哈希、旧 token 重连恢复、token 轮换、审计日志 | **35/35 PASS**（隔离实测，原 33 项保留并按 D-04 更新 2 处冲突断言） |
-| `node tools/smoke.mjs` | **自起隔离服务**（无需先开 5173；拒绝无确认连接 5173）：无头 Chrome CDP v1 交互 + 老板键 + Document PiP（条件项） | **18/18 PASS**（PiP 4 条件项无头实测通过） |
-| `node tools/ui-v2-test.mjs` | 自隔离服务（`PORT=0`）+ 无头 Chrome（`--remote-debugging-port=0` 私有 profile）+ 模拟手机：设备列表/当前、快捷指令、静音、自动浏览计数、宏构建器、日志、零控制台报错 | **17/17 PASS** |
-| `node tools/b-guard-test.mjs` | B 安全护栏与 V2/D-04/D-07 专项：`/ws` ticket/Origin、一次性 ticket、64KB 帧上限/掩码/RSV/分片、畸形 URI 容错、ACK 来源校验、顶号 pending 归属、非幂等超时 UNKNOWN 不重发、配置写失败 500 回滚、设备面白名单与 fail-closed、测试脚本 5173 拦截 | **40/40 PASS** |
-| `node tools/scene-unit-test.mjs` | U2 纯模块单元测试：11 必备字段、快捷键别名与禁裸键/冲突、CRUD、per-device 记忆、6 类损坏隔离与 `.bak` 恢复、写盘失败回滚、未实现动作 0 次触达底层、Manifest 与隐私红线 | **57/57 PASS** |
-| `node tools/scene-integration-test.mjs` | U2 真实隔离 server + V1/V2 模拟手机集成：真实下发与 ACK、媒体动作 0 指令、切场景不断 `/device`、锁定离线 OFFLINE 不串机、设备口 403、同 `DATA_DIR` 重启恢复 | **18/18 PASS** |
-| `node tools/scene-ui-test.mjs` | U2 无头 Chrome UI 端到端：默认场景首页、96 个旧 DOM ID 零丢失、同一 WebSocket 引用、真实回执与 UNSUPPORTED 零下发、裸键拦截、面板内滚轮、经典工作台兼容、刷新恢复 | **19/19 PASS** |
+| `node tools/device-test.mjs` | 自隔离服务（`PORT=0` + 临时 `DATA_DIR`）+ 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、D-04 不抢占、指令/ack、宏、自动浏览、HTTP API、持久化哈希、token 轮换 | **35/35 PASS** |
+| `node tools/ui-v2-test.mjs` | 自隔离服务 + 无头 Chrome + 模拟手机：设备列表、快捷指令、静音、自动浏览、宏构建器、零控制台报错 | **17/17 PASS** |
+| `node tools/b-guard-test.mjs` | B 安全护栏与 V2/D-04/D-07 专项：`/ws` ticket/Origin、一次性 ticket、64KB 帧/掩码/RSV/分片、非幂等 UNKNOWN 不重发、写失败回滚、跨站 32KB body 提前 403 不 RST、设备面白名单 | **41/41 PASS** |
+| `node tools/scene-unit-test.mjs` | U2 纯模块单测：必备字段、快捷键禁裸键/冲突、CRUD、损坏隔离与 `.bak`、未实现动作 0 触达底层 | **61/61 PASS** |
+| `node tools/scene-integration-test.mjs` | U2 真实隔离 server + 模拟手机集成：真实下发 ACK、切场景不断 `/device`、锁定离线 OFFLINE、设备口 403 | **18/18 PASS** |
+| `node tools/scene-ui-test.mjs` | U2 无头 Chrome 端到端：默认场景首页、96 个旧 DOM ID 零丢失、同一 WebSocket 引用、真实回执、快捷键拦截 | **19/19 PASS** |
+| `node tools/smoke.mjs` | **自起隔离服务**：无头 Chrome CDP v1 交互 + 老板键 + Document PiP | **18/18 PASS**（本环境 PiP 实测打开通过） |
+| `node tools/pairing-broker-test.mjs` | 配对 Broker 状态机、nonce 绑定、防冒领/防重放、Relay 票据单次性、Relay 断线重连与在途指令不补投 | **55/55 PASS** |
+| `node tools/relay-test.mjs` | Relay 服务绑定 fail-closed、鉴权与角色隔离、跨网络中继会话与 `relay-client` 白名单/非回环 `ws://` 硬拦截 | **62/62 PASS** |
+| `node tools/broker-http-test.mjs` | P1/P2/R1/B1/B2 HTTP 契约与精确键集、限速、WAL 撤销 R-REV-1..7 真实子进程重启、`configStore.save` 失败回滚、跨进程 RPC、内部密钥零泄露；**含 2026-12-25 新增的本机 RFC1918 真实非回环 socket 拓扑与防伪转发头测试** | **85/85 PASS** |
+| `node tools/broker-qr-ui-test.mjs` | 无头 Chrome F08/F09 二维码模式切换、V2 扫码闭环、降级提示；新手分享卡片与 `connect.html` 引导页；**含 2026-12-25 新增的分离平面分享、非回环 `apiToken` 登录卡片、非安全上下文复制降级与 V1/V2 链接真加载测试** | **28/28 PASS** |
+| `node tools/android-wiring-static-test.mjs` | Android F10–F14 接线静态契约、纯 Kotlin 零 `android.*` 检查、`AndroidManifest.xml`/`ScanActivity.kt`/`build.gradle.kts` 与基线 `0bd01cf` 逐字节零差异、根 0 依赖、GitHub 更新隔离、私网二次门禁、CI 固定测试签名工作流 | **33/33 PASS** |
+| `node tools/media-integration-test.mjs` | MediaSession 媒体控制权限与动作回执集成测试、D-07 设备面媒体 API 拒绝 | **12/12 PASS** |
+| `node tools/ap5-integration-test.mjs` | AP-5 跨模块端到端集成：Broker + Relay + 场景媒体动作 + 会话恢复与 ACK 去重 | **20/20 PASS** |
 
-`npm run test:all` 顺序运行以上全部 7 个脚本 + `smoke.mjs`，合计 **204 项断言**（全隔离环境实测两轮均 204/204 通过，详见 `docs/u2/U2-SCENE-TEST-REPORT.md`）。
+`npm run test:all` 顺序运行以上 **14 个 Node 测试脚本**，合计 **504 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
 
-- **已验证**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、自定义宏、HTTP API、Web 界面 + 浮窗 + 老板键、无头浏览器端到端。
-- **未验证**：真实 Android 手机安装与无障碍手势（debug APK 已在本机用 Gradle 8.9 + JDK 17 + SDK 34 编译成功，2026-12-24，`app-debug.apk` 1.37 MB，未真机验证）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路；真实网络下延迟。
+- **已验证（代码已实现 / 本地测试通过 / 本地真实进程与浏览器验证通过 / GitHub CI 云端真实 runner 验证通过）**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、宏、HTTP API、Web 界面 + 浮窗 + 老板键、V1/V2 配对与信封、WAL 撤销闭环、GitHub 自动发版与更新选版逻辑、局域网私网 HTTP 传输门禁与分离平面/非回环管理页登录流程（本机非回环 socket + 无头 Chrome 实测）。
+- **未验证（真机验证未通过/未执行）**：真实 Android 手机安装 APK 与无障碍手势（红线禁止本轮装机/连 adb）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路（AP-6c 冻结）。
 - 兼容：桌面 Chrome/Edge 116+（PiP）；Firefox 151+ 部分；Safari 不支持 PiP（有独立小窗退化 `?float=1`）。手机端 minSdk 26（Android 8.0+），无障碍手势 API 24+。
 
 ## 目录结构
@@ -226,10 +259,11 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 ```
 phonefloat/
 ├─ server.mjs              # 零依赖服务：mock / adb / device 三后端、配对、设备、自动浏览、宏、HTTP API
-├─ package.json            # Node >=18；scripts: start / test / test:ui / test:smoke / test:all / sim
+├─ package.json            # 服务端 Node >=18（测试与 sim-phone 需 Node 22+）；0 dependencies / 0 devDependencies
 ├─ README.md · LICENSE (MIT) · CHANGELOG.md · SECURITY.md · CONTRIBUTING.md · THIRD_PARTY_NOTICES.md
 ├─ Dockerfile · docker-compose.yml · .dockerignore · .gitignore
-├─ .github/workflows/ci.yml  # Ubuntu + Node 22：device-test / ui-v2-test / smoke
+├─ .github/workflows/ci.yml  # Ubuntu + Node 22 跑全部 14 个 Node 测试脚本 + android-tests（JDK17/Gradle8.9/SDK34 编译与 JVM 单测）
+├─ .github/workflows/release-apk.yml # v* 标签触发自动发版（固定公开 CI debug keystore + JVM 单测 + 上传 APK 到 Release）
 ├─ deploy/
 │  ├─ frps.toml / frpc.toml          # 反向隧道（VPS + 办公电脑）
 │  └─ nginx-phonefloat.conf          # 公网只放 /api/pair 与 /device
@@ -237,7 +271,7 @@ phonefloat/
 │  ├─ 方案梳理.md           # 需求/方案对比/隔离/风险/路线（v1.0）
 │  └─ 功能矩阵.md           # 2.0 功能 × 人群 × 部署/协议速查
 ├─ src/                    # B 阶段模块化核心（config/registry/state/command/connection/backends/protocol/codec 等，零依赖）
-├─ android/                # 手机端 Kotlin 工程（B 在隔离副本增改去重/确认弹窗等源码；当前环境无 JDK/SDK 未重新编译）
+├─ android/                # 手机端 Kotlin 工程（JDK 17 / Gradle 8.9 / SDK 34 已编译通过，85 项 JVM 单测通过；未真机装机）
 ├─ web/
 │  ├─ index.html           # 控制台 + 四页签（设备/自动化/接入/场景）+ 伪装表格
 │  ├─ style.css            # 深色 UI + 模拟信息流 + 浮窗 + 2.0 组件
@@ -258,7 +292,7 @@ phonefloat/
 
 完整威胁模型、部署红线与漏洞报告方式见 **[SECURITY.md](SECURITY.md)**。最基本的四条：
 
-1. 管理面（`/`、`/ws`、`/api/*`）只监听 `127.0.0.1`（局域网直连请用独立设备面监听器 `DEVICE_HOST` 指定内网网卡 IP，设备面仅放行 `POST /api/pair` 与 `/device`）；`/ws` 需一次性 ticket 或 token 且校验同源 Origin；`/api/*` 需 `apiToken`；公网入口只反代 `POST /api/pair` 与 `/device`（Nginx 模板其余一律 403）。
+1. 管理面（`/`、`/ws`、`/api/*`）默认只监听 `127.0.0.1`；局域网手机直连推荐用独立设备面监听器 `DEVICE_HOST` 指定本机内网网卡 IP（设备面仅放行 `GET /health`、`POST /api/pair`、`/device`，开启 `PAIR_BROKER_HTTP=1` 时再放行 P1/P2/R1，**不放行 `/`、`/connect.html` 或 `/ws`**）；`/ws` 需一次性 ticket 或 token 且校验同源 Origin，免 token 换 `/api/ws-ticket` 的引导仅限回环来源（非回环浏览器访问管理页需输入 `apiToken` 走网页登录卡片）；`/api/*` 需 `apiToken`；公网入口只反代 `POST /api/pair` 与 `/device`（Nginx 模板其余一律 403）。
 2. 配对码 6 位 + 10 分钟过期 + 用后自动轮换 + 按来源 IP 分桶失败限速（8 次/分钟 → 429；`PAIR_CODE` 固定环境变量仅限本地隔离测试，永不过期，正式环境禁用）；高对抗环境请加 VPN/访问控制或改用组网。
 3. `data/config.json` 含明文 API token 与设备 token 哈希，已加入 `.gitignore`；不要提交、不要随包分发；换 token 可删除对应字段/设备后重启。
 4. 仅用于你拥有或获授权的设备，遵守公司 IT 规定；老板键/低调模式只隐藏本机界面，不会隐藏电脑到中转服务器的那条 TLS 连接。
@@ -269,7 +303,7 @@ phonefloat/
 - 手机端无障碍/保活是最大变数：侧载受限设置、厂商杀后台、锁屏、无障碍被系统关都会让 `ack` 变 false 或设备离线；手机端会带原因，控制台日志会显示「失败：…」。
 - 公网部署必须按上面 Nginx 只放 `/api/pair` 与 `/device`；直接映射 5173 等于把无鉴权的控制台/API 放公网。frp 的 `proxyBindAddr` 要设 `127.0.0.1`，VPS 防火墙不要放行 7010。
 - 配对码 6 位 + 失败限速（8 次/分钟）+ 10 分钟过期，仍属轻量防暴力，不是企业级认证；高安全场景换长随机码或前置 VPN/组网。
-- 0.2.2 debug APK 历史上已用 Gradle 8.9 + JDK 17 + SDK 34 编译（2026-12-24 记录）；本隔离副本 B 阶段新增/修改的 Kotlin 代码因当前环境无 JDK/Android SDK（且未获批安装工具链）尚未重新编译与真机验证，使用前必须在具备工具链的环境 `assembleDebug` 验证并核对 keystore。
+- Android 编译状态（2026-12-25 维护轮更新）：本仓库源码已在隔离 JDK 17 + Gradle 8.9 + SDK 34 工具链下多次执行 `clean assembleDebug testDebugUnitTest` 成功（85/85 JVM 单测通过），GitHub Actions `android-tests` 与 `release-apk.yml` 亦编译通过；`AndroidManifest.xml` 与 `android/app/build.gradle.kts` 保持与基线 `0bd01cf` 逐字节一致。**但仍从未在任何真实手机上安装验证**，装机前务必核对签名证书（CI `v0.2.3`/`v0.2.4` 证书互不相同；CI `v0.2.5+` 使用仓库固定公开 debug 证书；本地直接 `assembleDebug` 默认用本机 `~/.android/debug.keystore`，与 CI 证书不同，跨来源覆盖需先卸载或先对齐 keystore）。
 - 后端仍是单进程内存态（在线设备、pending、自动浏览/宏运行态）；重启服务后设备会重连、token/宏/设置仍在。
 
 ## 开源发布清单 / Roadmap
