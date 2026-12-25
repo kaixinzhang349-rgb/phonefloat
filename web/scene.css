@@ -164,3 +164,11 @@ body.scene-view-active .classic-workspace-wrap[hidden] {
   .scene-check-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .scene-conn-card { grid-template-columns: 1fr; }
 }
+
+/* iPhone / iPad Safari：底部提示避开 Home 横条，触控输入不触发自动放大 */
+.scene-toast { bottom: max(26px, calc(env(safe-area-inset-bottom) + 12px)); }
+@media (pointer: coarse) {
+  .scene-btn, .scene-nav-btn, .scene-advanced summary, .scene-check-item { min-height: 44px; }
+  .scene-advanced summary { display: flex; align-items: center; }
+  .scene-field { min-height: 44px; font-size: 16px; }
+}

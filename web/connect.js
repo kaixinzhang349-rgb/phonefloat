@@ -12,6 +12,8 @@
   const packEl = $('manualPackText');
   const aiEl = $('aiReadableText');
   const modeIntroEl = $('modeIntro');
+  const isAppleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
   function parsePairs(raw) {
     const out = Object.create(null);
@@ -75,6 +77,15 @@
   }
 
   function render() {
+    if (isAppleMobile) {
+      document.body.classList.add('apple-mobile');
+      $('appleConsoleNotice').hidden = false;
+      $('connectHeroText').textContent = '在 Safari 中控制已连接的 Android 手机；iOS 被控端暂未提供。';
+      alertEl.className = 'alert warn';
+      alertEl.textContent = '当前是 iPhone / iPad：请使用下方网页控制台入口。Android 安装与配对步骤已为你隐藏。';
+      return;
+    }
+
     const rawHash = location.hash && location.hash.length > 1 ? location.hash.slice(1) : '';
     const rawQuery = location.search && location.search.length > 1 ? location.search.slice(1) : '';
     const parsed = parsePairs(rawHash || rawQuery);
@@ -243,7 +254,10 @@
       $('btnCopyPack').textContent = '已复制！现在去 APP 点「从剪贴板粘贴并一键配对」';
     } catch {
       packEl.select();
-      try { document.execCommand('copy'); $('btnCopyPack').textContent = '已复制！去 APP 粘贴即可'; } catch { $('btnCopyPack').textContent = '请长按上方文本框手动复制'; }
+      packEl.setSelectionRange(0, packEl.value.length);
+      let copied = false;
+      try { copied = document.execCommand('copy') === true; } catch { copied = false; }
+      $('btnCopyPack').textContent = copied ? '已复制！去 APP 粘贴即可' : '请长按上方文本框手动复制';
     }
   });
 

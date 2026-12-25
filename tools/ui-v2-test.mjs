@@ -212,15 +212,30 @@ async function main() {
   if (recoveryRes.exceptionDetails) throw new Error('恢复保存页面脚本异常：' + (recoveryRes.exceptionDetails.exception?.description || recoveryRes.exceptionDetails.text));
   const recoveryV = recoveryRes.result.value;
 
-  // 8) 390px 窄屏：宏卡片、编辑器及整页均不应横向溢出
-  let compactV;
+  // 8) iPhone 尺寸与触控仿真（Chromium CDP，不冒充真机 Safari 验收）：
+  // 验证安全区域声明、触控目标、横竖屏溢出、后台/BFCache 回连、复制失败反馈和苹果端指引。
+  let compactV = {};
+  let landscapeV = {};
+  let lifecycleV = {};
+  let copyFailureV = {};
+  let appleGuideV = {};
+  const iphoneUA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1';
   try {
-    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await send('Emulation.setUserAgentOverride', { userAgent: iphoneUA, platform: 'iPhone' });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true, screenWidth: 390, screenHeight: 844 });
+    await send('Page.reload', { ignoreCache: true });
+    await sleep(1000);
     const compactRes = await send('Runtime.evaluate', {
-      expression: `(async () => {
-        await new Promise((r) => setTimeout(r, 150));
-        const card = document.querySelector('#macroList').closest('.card');
-        const builder = document.querySelector('#macroFieldset');
+      expression: `(() => {
+        const $ = (s) => document.querySelector(s);
+        const card = $('#macroList').closest('.card');
+        const builder = $('#macroFieldset');
+        const targetSelectors = ['#btnSaveMacro', '#btnAddStep', '#stepAction', '#macroName', '.tab.active', '.macro-run'];
+        const smallTargets = targetSelectors.flatMap((selector) => Array.from(document.querySelectorAll(selector))
+          .filter((el) => getComputedStyle(el).display !== 'none')
+          .filter((el) => el.getBoundingClientRect().height < 43.5)
+          .map((el) => selector + ':' + el.getBoundingClientRect().height));
         return {
           viewport: innerWidth,
           pageWidth: document.documentElement.scrollWidth,
@@ -228,13 +243,89 @@ async function main() {
           cardScroll: card.scrollWidth,
           builderClient: builder.clientWidth,
           builderScroll: builder.scrollWidth,
+          viewportCover: document.querySelector('meta[name="viewport"]').content.includes('viewport-fit=cover'),
+          safeAreaSupported: CSS.supports('padding-left: max(1px, env(safe-area-inset-left))'),
+          coarse: matchMedia('(pointer: coarse)').matches && navigator.maxTouchPoints > 0,
+          inputFont: parseFloat(getComputedStyle($('#macroName')).fontSize),
+          smallTargets,
         };
+      })()`,
+      returnByValue: true,
+    });
+    compactV = compactRes.result.value;
+
+    const lifecycleRes = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, ms = 5000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await sleep(50); } return false; };
+        const out = { initialOpen: window.PF.isSocketOpen() };
+        const first = window.PF.getSocket();
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+        out.closedOnPagehide = window.PF.getSocket() === null && (first.readyState === 2 || first.readyState === 3);
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        out.resumedFromBfcache = await until(() => window.PF.isSocketOpen() && window.PF.getSocket() !== first);
+        const second = window.PF.getSocket();
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        out.closedWhenHidden = window.PF.getSocket() === null && (second.readyState === 2 || second.readyState === 3);
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+        out.resumedWhenVisible = await until(() => window.PF.isSocketOpen() && window.PF.getSocket() !== second);
+        delete document.visibilityState;
+        return out;
       })()`,
       awaitPromise: true, returnByValue: true,
     });
-    compactV = compactRes.result.value;
+    if (lifecycleRes.exceptionDetails) throw new Error('生命周期测试脚本异常：' + (lifecycleRes.exceptionDetails.exception?.description || lifecycleRes.exceptionDetails.text));
+    lifecycleV = lifecycleRes.result.value;
+
+    const copyRes = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const until = async (fn, ms = 3000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (fn()) return true; await sleep(50); } return false; };
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new Error('test denied'); } } });
+        document.execCommand = () => false;
+        document.querySelector('#btnCopyPair').click();
+        const shown = await until(() => document.querySelector('#toast').textContent.includes('复制失败'));
+        return { shown, text: document.querySelector('#toast').textContent };
+      })()`,
+      awaitPromise: true, returnByValue: true, userGesture: true,
+    });
+    if (copyRes.exceptionDetails) throw new Error('复制失败反馈测试异常：' + (copyRes.exceptionDetails.exception?.description || copyRes.exceptionDetails.text));
+    copyFailureV = copyRes.result.value;
+
+    await send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 3, mobile: true, screenWidth: 844, screenHeight: 390 });
+    await sleep(150);
+    const landscapeRes = await send('Runtime.evaluate', {
+      expression: `({ viewport: innerWidth, pageWidth: document.documentElement.scrollWidth, coarse: matchMedia('(pointer: coarse)').matches })`,
+      returnByValue: true,
+    });
+    landscapeV = landscapeRes.result.value;
+
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true, screenWidth: 390, screenHeight: 844 });
+    await send('Page.navigate', { url: BASE + '/connect.html#v=1&server=' + encodeURIComponent(BASE) + '&code=135790' });
+    await sleep(600);
+    const guideRes = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const notice = document.querySelector('#appleConsoleNotice');
+        const consoleLink = notice.querySelector('a[href*="view=classic"]');
+        return {
+          appleClass: document.body.classList.contains('apple-mobile'),
+          noticeVisible: !notice.hidden && getComputedStyle(notice).display !== 'none',
+          androidStepsHidden: Array.from(document.querySelectorAll('.android-only')).every((el) => getComputedStyle(el).display === 'none'),
+          alertText: document.querySelector('#connectAlert').textContent,
+          consoleLink: Boolean(consoleLink),
+          consoleTargetHeight: consoleLink ? consoleLink.getBoundingClientRect().height : 0,
+          viewport: innerWidth,
+          pageWidth: document.documentElement.scrollWidth,
+        };
+      })()`,
+      returnByValue: true,
+    });
+    appleGuideV = guideRes.result.value;
   } finally {
     await send('Emulation.clearDeviceMetricsOverride');
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false });
   }
 
   check('自动化页签激活', v.activeTabAutomation === true);
@@ -271,8 +362,17 @@ async function main() {
   check('保存期间锁定编辑器，真实写入失败时保留草稿且不产生宏', failureV.disabledDuringSave === true && failureV.failedAckShown === true
     && failureV.draftPreserved === true && failureV.notInMacroList === true && (failureV.errorText || '').includes('草稿已保留'), failureV.errorText);
   check('配置恢复后可复用原草稿成功保存', recoveryV.savedAfterRecovery === true && recoveryV.draftCleared === true, recoveryV.successText);
-  check('390px 窄屏无页面、宏卡片或编辑器横向溢出', compactV.viewport === 390 && compactV.pageWidth <= 391
+  check('iPhone 竖屏安全区域声明与触控环境生效', compactV.viewportCover === true && compactV.safeAreaSupported === true && compactV.coarse === true, JSON.stringify({ viewportCover: compactV.viewportCover, safeAreaSupported: compactV.safeAreaSupported, coarse: compactV.coarse }));
+  check('iPhone 390px 竖屏无页面、宏卡片或编辑器横向溢出', compactV.viewport === 390 && compactV.pageWidth <= 391
     && compactV.cardScroll <= compactV.cardClient + 1 && compactV.builderScroll <= compactV.builderClient + 1, JSON.stringify(compactV));
+  check('触控目标至少 44px 且输入字号防止 Safari 自动放大', compactV.inputFont >= 16 && Array.isArray(compactV.smallTargets) && compactV.smallTargets.length === 0, JSON.stringify({ inputFont: compactV.inputFont, smallTargets: compactV.smallTargets }));
+  check('BFCache 暂停会关闭旧连接并在恢复后建立新连接', lifecycleV.initialOpen === true && lifecycleV.closedOnPagehide === true && lifecycleV.resumedFromBfcache === true, JSON.stringify(lifecycleV));
+  check('模拟 Safari 后台冻结后回到前台会立即换新连接', lifecycleV.closedWhenHidden === true && lifecycleV.resumedWhenVisible === true, JSON.stringify(lifecycleV));
+  check('iPhone 844px 横屏无横向溢出且保持触控布局', landscapeV.viewport === 844 && landscapeV.pageWidth <= 845 && landscapeV.coarse === true, JSON.stringify(landscapeV));
+  check('剪贴板与兜底复制都失败时如实提示而不报成功', copyFailureV.shown === true && (copyFailureV.text || '').includes('手动复制'), copyFailureV.text);
+  check('iPhone 配对页改引导至控制台并隐藏 Android 空操作步骤', appleGuideV.appleClass === true && appleGuideV.noticeVisible === true
+    && appleGuideV.androidStepsHidden === true && appleGuideV.consoleLink === true && appleGuideV.consoleTargetHeight >= 47.5
+    && (appleGuideV.alertText || '').includes('iPhone') && appleGuideV.pageWidth <= appleGuideV.viewport + 1, JSON.stringify(appleGuideV));
   check('浏览器控制台零报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '));
 
   console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);

@@ -103,15 +103,25 @@
     try {
       await navigator.clipboard.writeText(text);
       PF.toast(okMsg);
+      return true;
     } catch {
+      const previousFocus = document.activeElement;
       const ta = document.createElement('textarea');
       ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
+      ta.readOnly = true;
+      ta.setAttribute('aria-hidden', 'true');
+      ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0;font-size:16px;pointer-events:none';
       document.body.appendChild(ta);
       ta.select();
-      try { document.execCommand('copy'); PF.toast(okMsg); } catch { PF.toast('复制失败，请手动选择'); }
+      ta.setSelectionRange(0, ta.value.length);
+      let copied = false;
+      try { copied = document.execCommand('copy') === true; } catch { copied = false; }
       ta.remove();
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        try { previousFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+      }
+      PF.toast(copied ? okMsg : '复制失败，请长按文本手动复制');
+      return copied;
     }
   }
 

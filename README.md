@@ -4,7 +4,7 @@
 
 > 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议） · **[给电脑 AI 一键部署：复制话术/丢链接（豆包工作、WorkBuddy）](docs/AI-SETUP-PROMPT.md)**
 
-**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**14 Node test scripts, 520 assertions, 0 FAIL**, including real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**14 Node test scripts, 527 assertions, 0 FAIL**, including real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
 ## 新手一键链接配置与 AI 助手分享（v0.2.4）
 
@@ -126,6 +126,18 @@
 
 ![场景与接入](preview/float.png)
 
+## iPhone / iPad Safari 控制端
+
+iPhone 和 iPad 可以作为**控制端**，在 Safari 中打开工作台并控制已连接的 Android 手机；**iOS 被控端仍未提供**，Android APK 也不能安装到苹果设备。
+
+- 页面启用 `viewport-fit=cover` 并处理刘海、圆角与底部 Home 横条安全区域；390px 竖屏和 844px 横屏布局均无横向溢出。
+- 触控设备的主要按钮目标至少 44px，表单字号至少 16px，避免 Safari 聚焦输入框时自动放大；场景提示和管理令牌弹层同样适配安全区域与滚动。
+- 页面切到后台、进入 BFCache 或断网时会关闭旧 WebSocket，回到前台/网络恢复后立即重新握手同步状态，**不会自动重发控制指令**。不支持 Document PiP 的苹果浏览器会明确提示只能打开独立控制页，不冒充置顶浮窗。
+- 苹果设备打开 `connect.html` 时会隐藏 Android 安装/无障碍步骤，改为显示网页控制台入口。管理页仍需按本文局域网方式绑定；若浏览器要求 `apiToken`，在电脑端 `data/config.json` 获取后自行粘贴，严禁把管理页或令牌暴露到公网。
+- 复制配对信息优先使用系统剪贴板；非安全上下文走兼容兜底，兜底也失败时会如实提示长按手动复制，不再假报成功。
+
+> 验证边界：上述场景已通过 Chromium 的 iPhone 尺寸、UA 与触控仿真测试，**不等于已在真实 iPhone/iPad Safari 上验收**。真机 Safari 的地址栏伸缩、系统手势与后台策略仍建议实机复核。
+
 ## 快速开始（本机演示，30 秒）
 
 ```bash
@@ -234,7 +246,7 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 | 命令（均在 `npm run test:all` 中顺序执行） | 覆盖 | 最近结果 |
 | --- | --- | --- |
 | `node tools/device-test.mjs` | 自隔离服务（`PORT=0` + 临时 `DATA_DIR`）+ 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、D-04 不抢占、指令/ack、宏编辑/停止/原设备绑定、自动浏览、HTTP API 真实步数、持久化哈希、token 轮换 | **40/40 PASS** |
-| `node tools/ui-v2-test.mjs` | 自隔离服务 + 无头 Chrome + 模拟手机：设备列表、快捷指令、静音、自动浏览、宏构建/编辑/步骤排序/停止、目标提示、更多菜单、真实写入失败留稿/恢复重试、390px 窄屏、零控制台报错 | **28/28 PASS** |
+| `node tools/ui-v2-test.mjs` | 自隔离服务 + 无头 Chrome + 模拟手机：设备列表、快捷指令、静音、自动浏览、宏构建/编辑/步骤排序/停止、目标提示、更多菜单、真实写入失败留稿/恢复重试；iPhone 390/844px 横竖屏、触控/字号、安全区域声明、后台与 BFCache 回连、复制失败真实反馈、苹果端控制台指引、零控制台报错 | **35/35 PASS** |
 | `node tools/b-guard-test.mjs` | B 安全护栏与 V2/D-04/D-07 专项：`/ws` ticket/Origin、一次性 ticket、64KB 帧/掩码/RSV/分片、非幂等 UNKNOWN 不重发、写失败回滚、跨站 32KB body 提前 403 不 RST、设备面白名单 | **41/41 PASS** |
 | `node tools/scene-unit-test.mjs` | U2 纯模块单测：必备字段、快捷键禁裸键/冲突、CRUD、损坏隔离与 `.bak`、未实现动作 0 触达底层 | **61/61 PASS** |
 | `node tools/scene-integration-test.mjs` | U2 真实隔离 server + 模拟手机集成：真实下发 ACK、切场景不断 `/device`、锁定离线 OFFLINE、设备口 403 | **18/18 PASS** |
@@ -248,7 +260,7 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 | `node tools/media-integration-test.mjs` | MediaSession 媒体控制权限与动作回执集成测试、D-07 设备面媒体 API 拒绝 | **12/12 PASS** |
 | `node tools/ap5-integration-test.mjs` | AP-5 跨模块端到端集成：Broker + Relay + 场景媒体动作 + 会话恢复与 ACK 去重 | **20/20 PASS** |
 
-`npm run test:all` 顺序运行以上 **14 个 Node 测试脚本**，合计 **520 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
+`npm run test:all` 顺序运行以上 **14 个 Node 测试脚本**，合计 **527 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
 
 - **已验证（代码已实现 / 本地测试通过 / 本地真实进程与浏览器验证通过 / GitHub CI 云端真实 runner 验证通过）**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、宏、HTTP API、Web 界面 + 浮窗 + 老板键、V1/V2 配对与信封、WAL 撤销闭环、GitHub 自动发版与更新选版逻辑、局域网私网 HTTP 传输门禁与分离平面/非回环管理页登录流程（本机非回环 socket + 无头 Chrome 实测）。
 - **未验证（真机验证未通过/未执行）**：真实 Android 手机安装 APK 与无障碍手势（红线禁止本轮装机/连 adb）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路（AP-6c 冻结）。
@@ -283,7 +295,7 @@ phonefloat/
 │  ├─ device-test.mjs      # 服务端集成测试（40 项，含宏停止/原设备绑定与 D-04 锁定/离线断言）
 │  ├─ b-guard-test.mjs     # B 阶段安全护栏与 V2 专项测试
 │  ├─ smoke.mjs            # v1 界面冒烟（自隔离 14+4 条件项，默认不碰 5173）
-│  └─ ui-v2-test.mjs       # v2 界面端到端（28 项，含宏编辑/步骤排序/停止/失败留稿/窄屏）
+│  └─ ui-v2-test.mjs       # v2 界面端到端（35 项，含宏编辑/停止/失败留稿与 iPhone 仿真）
 ├─ preview/                # main.png / automation.png / float.png / stealth.png
 └─ data/config.json        # 运行时生成（gitignore）：设备 token 哈希、宏、apiToken、公网地址
 ```

@@ -258,7 +258,7 @@
     gate.id = 'pfAdminAuthGate';
     gate.setAttribute('role', 'dialog');
     gate.setAttribute('aria-modal', 'true');
-    gate.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,0.62);display:flex;align-items:center;justify-content:center;padding:18px';
+    gate.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,0.62);display:flex;align-items:flex-start;justify-content:center;padding:max(18px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left));overflow-y:auto';
     const card = document.createElement('div');
     card.style.cssText = 'max-width:520px;width:100%;background:#ffffff;color:#0f172a;border-radius:14px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.28);font-family:system-ui,-apple-system,sans-serif;line-height:1.55';
     const h = document.createElement('h3');
@@ -279,7 +279,7 @@
     input.autocomplete = 'off';
     input.spellcheck = false;
     input.placeholder = '粘贴 apiToken（pf_…）';
-    input.style.cssText = 'width:100%;box-sizing:border-box;margin-top:8px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px';
+    input.style.cssText = 'width:100%;box-sizing:border-box;margin-top:8px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px';
     const errEl = document.createElement('div');
     errEl.id = 'pfAdminAuthErr';
     errEl.style.cssText = 'min-height:20px;margin-top:6px;font-size:12px;color:#b91c1c';
@@ -307,9 +307,36 @@
     document.body.appendChild(gate);
   }
 
+  function scheduleReconnect(delayMs = 2500) {
+    clearTimeout(wsRetry);
+    if (document.visibilityState === 'hidden') return;
+    wsRetry = setTimeout(connect, delayMs);
+  }
+
+  function suspendConnection(text) {
+    ++connectSeq; // 使尚未完成的 ticket 请求与旧 socket 回调失效
+    clearTimeout(wsRetry);
+    const previous = socket;
+    socket = null;
+    if (previous && (previous.readyState === 0 || previous.readyState === 1)) {
+      try { previous.close(); } catch { /* ignore */ }
+    }
+    if (text) setConn('offline', text);
+  }
+
+  function resumeConnection() {
+    if (document.visibilityState === 'hidden' || location.protocol === 'file:' || !location.host) return;
+    connect();
+  }
+
   function connect() {
+    const previous = socket;
+    socket = null;
     const seq = ++connectSeq;
     clearTimeout(wsRetry);
+    if (previous && (previous.readyState === 0 || previous.readyState === 1)) {
+      try { previous.close(); } catch { /* ignore */ }
+    }
     if (location.protocol === 'file:' || !location.host) {
       setConn('offline', '本地演示（无后端）');
       modeBadge.textContent = '离线';
@@ -336,7 +363,7 @@
         } catch {
           setConn('offline', '本地演示（无后端）');
           clearTimeout(wsRetry);
-          wsRetry = setTimeout(connect, 2500);
+          scheduleReconnect();
           return;
         }
 
@@ -359,7 +386,7 @@
           if (socket === ws) socket = null;
           setConn('offline', '后端已断开 · 本地演示中');
           clearTimeout(wsRetry);
-          wsRetry = setTimeout(connect, 2500);
+          scheduleReconnect();
         };
 
         ws.onerror = () => { /* 随后触发 onclose */ };
@@ -379,9 +406,20 @@
         }
         setConn('offline', '后端未连接 · 本地演示中');
         clearTimeout(wsRetry);
-        wsRetry = setTimeout(connect, 2500);
+        scheduleReconnect();
       });
   }
+
+  // Safari 在后台会冻结计时器并可能保留一个看似 OPEN、实际已失效的 WebSocket。
+  // 回到前台时主动建立新连接；只重新握手与同步状态，绝不自动重发控制指令。
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') suspendConnection('页面已切到后台 · 返回后自动重连');
+    else resumeConnection();
+  });
+  window.addEventListener('pagehide', () => suspendConnection('页面已暂停 · 返回后自动重连'));
+  window.addEventListener('pageshow', (event) => { if (event.persisted) resumeConnection(); });
+  window.addEventListener('offline', () => suspendConnection('网络已断开 · 恢复后自动重连'));
+  window.addEventListener('online', resumeConnection);
 
   /* ------------------------------------------------------------------ */
   /* 信息流：索引、拖拽、滑动                                            */
@@ -823,7 +861,11 @@
       toast('弹窗被拦截，请允许弹窗');
       log('浮窗弹窗被浏览器拦截', true);
     } else {
-      log('已打开独立小窗（可用 PowerToys 置顶）');
+      const appleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent)
+        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      log(appleMobile
+        ? '已打开独立控制页（iPhone / iPad 不支持电脑式置顶浮窗）'
+        : '已打开独立小窗（可用 PowerToys 置顶）');
     }
   }
 
