@@ -147,13 +147,13 @@ async function main() {
   const cs = createConfigStore({ dataDir: tmpData });
   cs.load();
   const dr = createDeviceRegistry({ configStore: cs });
-  const broker = createPairingBroker({ configStore: cs, deviceRegistry: dr });
+  const broker = createPairingBroker({ configStore: cs, deviceRegistry: dr, tokenDeliveryMode: 'plain-https' });
 
   async function issueDeviceCred(controllerId = 'ctrl-A') {
     const p = broker.createPairing({ controllerId });
     const n = 'nonce-' + Math.random().toString(36).slice(2) + '12345678';
     broker.beginPairingOnDevice({ pairingId: p.pairingId, secret: p.secret, deviceNonce: n, deviceName: 'Relay测试机' });
-    return broker.confirmPairingOnDevice({ pairingId: p.pairingId, deviceNonce: n, approved: true });
+    return broker.confirmPairingOnDevice({ pairingId: p.pairingId, secret: p.secret, deviceNonce: n, approved: true });
   }
   function issueCtrlTicket(controllerId = 'ctrl-A') {
     return broker.issueControllerTicket({ controllerId }).relayTicket;
@@ -172,7 +172,7 @@ async function main() {
   const bad1Close = await bad1.waitClose();
   check('无效票据返回 INVALID_CREDENTIAL 并以 4401 关闭连接', !bad1Msg.ok && bad1Msg.errorCode === 'INVALID_CREDENTIAL' && bad1Close && bad1Close.code === 4401);
 
-  const shortBroker = createPairingBroker({ configStore: cs, deviceRegistry: dr, ticketTtlMs: 1200 });
+  const shortBroker = createPairingBroker({ configStore: cs, deviceRegistry: dr, ticketTtlMs: 1200, tokenDeliveryMode: 'plain-https' });
   const shortCtrlTk = shortBroker.issueControllerTicket({ controllerId: 'ctrl-exp' }).relayTicket;
   await sleep(1300);
   const relayExp = createRelayServer({ host: '127.0.0.1', port: 0, verifyAuth: (m) => shortBroker.verifyRelayTicket({ credential: m.credential, role: m.role, deviceId: m.deviceId, controllerId: m.controllerId }) });
@@ -387,7 +387,7 @@ async function main() {
   await app.start();
   closers.push(() => app.stop());
 
-  const appBroker = createPairingBroker({ configStore: app.configStore, deviceRegistry: app.deviceRegistry });
+  const appBroker = createPairingBroker({ configStore: app.configStore, deviceRegistry: app.deviceRegistry, tokenDeliveryMode: 'plain-https' });
   const appRelay = createRelayServer({
     host: '127.0.0.1', port: 0,
     verifyAuth: (m) => appBroker.verifyRelayTicket({ credential: m.credential, role: m.role, deviceId: m.deviceId, controllerId: m.controllerId }),
@@ -413,7 +413,7 @@ async function main() {
   const bp = appBroker.createPairing({ controllerId: appCtrlId, deviceNameHint: '隧道手机一号' });
   const bn = 'nonce-tunnel-1234567890';
   appBroker.beginPairingOnDevice({ pairingId: bp.pairingId, secret: bp.secret, deviceNonce: bn });
-  const paired = await appBroker.confirmPairingOnDevice({ pairingId: bp.pairingId, deviceNonce: bn, approved: true });
+  const paired = await appBroker.confirmPairingOnDevice({ pairingId: bp.pairingId, secret: bp.secret, deviceNonce: bn, approved: true });
   check('Broker 配对把设备写入 shared-controller 的 deviceRegistry 且 config.json 有对应 tokenHash',
     paired.ok && Boolean(app.deviceRegistry.findByToken(paired.token)));
 
@@ -453,7 +453,7 @@ async function main() {
   const bp2 = appBroker.createPairing({ controllerId: appCtrlId, deviceNameHint: '隧道手机二号-丢ACK' });
   const bn2 = 'nonce-tunnel-9876543210';
   appBroker.beginPairingOnDevice({ pairingId: bp2.pairingId, secret: bp2.secret, deviceNonce: bn2 });
-  const paired2 = await appBroker.confirmPairingOnDevice({ pairingId: bp2.pairingId, deviceNonce: bn2, approved: true });
+  const paired2 = await appBroker.confirmPairingOnDevice({ pairingId: bp2.pairingId, secret: bp2.secret, deviceNonce: bn2, approved: true });
   const phone2 = makePeer(appRelayUrl, { type: 'relay_auth', role: 'device', credential: paired2.relayTicket, deviceId: paired2.deviceId });
   const phone2Cmds = [];
   phone2.ws.addEventListener('message', (ev) => {
@@ -602,6 +602,172 @@ async function main() {
     && postPhone.allReceived.filter((m) => m.type === 'cmd').length === 1
     && postPhone.allReceived.some((m) => m.type === 'cmd' && m.action === 'swipe' && m.dir === 'down'),
     `postCmds=${postPhone.allReceived.filter((m) => m.type === 'cmd').length}`);
+
+  /* ---------- 5b. AP-6a F04 复合键多控制器隔离与 relay_kick_device（4412） ---------- */
+  const multiCreds = new Map([
+    ['mk-devA-shared', { role: 'device', deviceId: 'd_shared_001', controllerId: 'ctrl-MA' }],
+    ['mk-devB-shared', { role: 'device', deviceId: 'd_shared_001', controllerId: 'ctrl-MB' }],
+    ['mk-devA-only', { role: 'device', deviceId: 'd_only_A_001', controllerId: 'ctrl-MA' }],
+    ['mk-ctrlA', { role: 'controller', controllerId: 'ctrl-MA' }],
+    ['mk-ctrlB', { role: 'controller', controllerId: 'ctrl-MB' }],
+  ]);
+  const relayMulti = createRelayServer({
+    host: '127.0.0.1', port: 0,
+    verifyAuth: (m) => {
+      const t = multiCreds.get(String(m.credential || ''));
+      if (!t || m.role !== t.role) return { ok: false, errorCode: 'INVALID_CREDENTIAL' };
+      return { ok: true, ...t };
+    },
+  });
+  const rmInfo = await relayMulti.start();
+  closers.push(() => relayMulti.close());
+  const rmUrl = `ws://127.0.0.1:${rmInfo.port}/relay`;
+
+  const devA = makePeer(rmUrl, { type: 'relay_auth', role: 'device', credential: 'mk-devA-shared', deviceId: 'd_shared_001' });
+  const devAAuth = await devA.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  const devB = makePeer(rmUrl, { type: 'relay_auth', role: 'device', credential: 'mk-devB-shared', deviceId: 'd_shared_001' });
+  const devBAuth = await devB.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  await sleep(120);
+  check('复合键隔离：ctrl-MA 与 ctrl-MB 下同名 deviceId 各自独立在线，互不顶号（无 4409、devicesOnline=2）',
+    devAAuth.ok && devBAuth.ok && !devA.closed && !devB.closed && relayMulti.stats().devicesOnline === 2
+    && devAAuth.relaySessionId !== devBAuth.relaySessionId);
+
+  const devOnlyA = makePeer(rmUrl, { type: 'relay_auth', role: 'device', credential: 'mk-devA-only', deviceId: 'd_only_A_001' });
+  await devOnlyA.wait((m) => m.type === 'relay_auth_result' && m.ok);
+
+  const ctrlMA = makePeer(rmUrl, { type: 'relay_auth', role: 'controller', credential: 'mk-ctrlA' });
+  await ctrlMA.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  const snapMA = await ctrlMA.wait((m) => m.type === 'relay_peer_snapshot');
+  const ctrlMB = makePeer(rmUrl, { type: 'relay_auth', role: 'controller', credential: 'mk-ctrlB' });
+  await ctrlMB.wait((m) => m.type === 'relay_auth_result' && m.ok);
+  const snapMB = await ctrlMB.wait((m) => m.type === 'relay_peer_snapshot');
+  const mbInA = snapMA.devices.find((d) => d.deviceId === 'd_shared_001');
+  const mbInB = snapMB.devices.find((d) => d.deviceId === 'd_shared_001');
+  check('复合键快照：各控制器快照只含本命名空间设备与对应 relaySessionId（输出裸 deviceId 不暴露复合键）',
+    snapMA.devices.length === 2 && snapMB.devices.length === 1
+    && mbInA && mbInA.relaySessionId === devAAuth.relaySessionId
+    && mbInB && mbInB.relaySessionId === devBAuth.relaySessionId
+    && !snapMB.devices.some((d) => d.deviceId === 'd_only_A_001'));
+
+  ctrlMB.send({ type: 'relay_to_device', deviceId: 'd_shared_001', payload: { type: 'cmd', id: 8801, action: 'tap' } });
+  await devB.wait((m) => m.type === 'cmd' && m.id === 8801, 'devB receives ctrlB cmd');
+  ctrlMA.send({ type: 'relay_to_device', deviceId: 'd_shared_001', payload: { type: 'cmd', id: 8802, action: 'back' } });
+  await devA.wait((m) => m.type === 'cmd' && m.id === 8802, 'devA receives ctrlA cmd');
+  await sleep(120);
+  check('同名 deviceId 跨控制器互不串指令：ctrlMB 的指令只到 devB，ctrlMA 的指令只到 devA',
+    !devA.allReceived.some((m) => m.id === 8801) && !devB.allReceived.some((m) => m.id === 8802));
+
+  const onlyABefore = devOnlyA.allReceived.length;
+  ctrlMB.send({ type: 'relay_to_device', deviceId: 'd_only_A_001', payload: { type: 'cmd', id: 8803, action: 'home' } });
+  const kickCrossRoute = await ctrlMB.wait((m) => m.type === 'relay_route_error' && m.errorCode === 'NOT_BOUND');
+  ctrlMB.send({ type: 'relay_kick_device', deviceId: 'd_only_A_001' });
+  const kickCrossErr = await ctrlMB.wait((m) => m.type === 'relay_route_error' && m.errorCode === 'NOT_BOUND', 'cross kick NOT_BOUND');
+  await sleep(120);
+  check('跨命名空间路由与踢线他人独占设备均回 NOT_BOUND 且目标零接收零断连',
+    kickCrossRoute.errorCode === 'NOT_BOUND' && kickCrossErr.errorCode === 'NOT_BOUND'
+    && !devOnlyA.closed && devOnlyA.allReceived.length === onlyABefore);
+
+  devOnlyA.send({ type: 'relay_kick_device', deviceId: 'd_shared_001' });
+  await sleep(120);
+  check('设备角色伪造 relay_kick_device 被上行白名单忽略（两端同名设备均未被踢）', !devB.closed && !devA.closed);
+
+  ctrlMB.send({ type: 'relay_kick_device', deviceId: 'd_shared_001' });
+  const devBKickErr = await devB.wait((m) => m.type === 'error' && m.detail === 'device_removed', 'devB device_removed');
+  const devBClose = await devB.waitClose(3000);
+  const downMB = await ctrlMB.wait((m) => m.type === 'relay_peer' && m.event === 'down' && m.deviceId === 'd_shared_001', 'down for devB');
+  await sleep(150);
+  check('relay_kick_device：只踢本命名空间设备，目标先收 device_removed 再以 4412 关闭并广播 down，另一控制器同名设备不受影响',
+    devBKickErr.detail === 'device_removed' && devBClose && devBClose.code === 4412 && devBClose.reason === 'device_revoked'
+    && downMB.relaySessionId === devBAuth.relaySessionId
+    && !devA.closed && relayMulti.stats().devicesOnline === 2);
+  ctrlMA.send({ type: 'relay_to_device', deviceId: 'd_shared_001', payload: { type: 'cmd', id: 8804, action: 'home' } });
+  await devA.wait((m) => m.type === 'cmd' && m.id === 8804, 'devA still works after devB kick');
+  check('被踢一侧不影响 ctrl-MA 同名设备继续正常收发指令', !devA.closed);
+
+  /* ---------- 5c. AP-6a F03 relay-client sendControl 白名单与非回环 ws:// 硬拦截 ---------- */
+  function makeFakeWsFactory() {
+    const sockets = [];
+    const factory = (url) => {
+      const listeners = {};
+      const s = {
+        url, readyState: 0, bufferedAmount: 0, sent: [],
+        addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+        emit(type, ev = {}) { for (const fn of (listeners[type] || [])) fn(ev); },
+        send(text) { this.sent.push(String(text)); },
+        close() { if (this.readyState === 3) return; this.readyState = 3; this.emit('close', { code: 1000, reason: 'closed' }); },
+        triggerOpen() { this.readyState = 1; this.emit('open', {}); },
+      };
+      sockets.push(s);
+      return s;
+    };
+    return { factory, sockets };
+  }
+
+  const fakeWs = makeFakeWsFactory();
+  const rcCtrl = createRelayClient({
+    getUrl: () => 'ws://127.0.0.1:19999/relay',
+    getCredential: () => 'rt_fake_controller_ticket_12345678',
+    controllerId: 'ctl_' + '11'.repeat(16),
+    bridge: { attachVirtualDevice() {}, detachVirtualDevice() {}, handleVirtualDeviceMessage() {} },
+    webSocketFactory: fakeWs.factory,
+    reconnectBaseMs: 60000,
+    reconnectMaxMs: 60000,
+  });
+  void rcCtrl.connect();
+  await sleep(30);
+  const sock0 = fakeWs.sockets[0];
+  sock0.triggerOpen();
+  await sleep(20);
+  sock0.sent.length = 0; // 清掉首帧 relay_auth
+  const scOnlineOk = rcCtrl.sendControl({ type: 'relay_kick_device', deviceId: 'd_kick_target_1', extraInjected: 'must-drop' });
+  const scBadType = rcCtrl.sendControl({ type: 'relay_to_device', deviceId: 'd_kick_target_1', payload: { type: 'cmd' } });
+  const scBadId = rcCtrl.sendControl({ type: 'relay_kick_device', deviceId: 123 });
+  const afterOnlineCount = sock0.sent.length;
+  check('sendControl：合法在线 relay_kick_device 返回 true 且只发送白名单字段帧，其它类型/非法参数返回 false 且不发送',
+    scOnlineOk === true && afterOnlineCount === 1
+    && JSON.stringify(JSON.parse(sock0.sent[0])) === JSON.stringify({ type: 'relay_kick_device', deviceId: 'd_kick_target_1' })
+    && scBadType === false && scBadId === false);
+
+  sock0.close(); // 触发离线
+  await sleep(30);
+  const scOffline = rcCtrl.sendControl({ type: 'relay_kick_device', deviceId: 'd_offline_target' });
+  await sleep(80);
+  check('sendControl：离线返回 false 且不缓存，离线期间指令不会在后续恢复时补发',
+    scOffline === false && fakeWs.sockets.length === 1 && sock0.sent.length === afterOnlineCount);
+  await rcCtrl.stop();
+
+  const insecureStatuses = [];
+  let insecureFactoryCalls = 0;
+  let insecureCredCalls = 0;
+  const rcInsecure = createRelayClient({
+    getUrl: () => 'ws://203.0.113.10/relay',
+    getCredential: () => { insecureCredCalls += 1; return 'rt_should_never_be_fetched'; },
+    controllerId: 'ctl_' + '22'.repeat(16),
+    bridge: { attachVirtualDevice() {}, detachVirtualDevice() {}, handleVirtualDeviceMessage() {} },
+    webSocketFactory: () => { insecureFactoryCalls += 1; throw new Error('must not create socket'); },
+    onStatus: (s) => insecureStatuses.push(s.event),
+    reconnectBaseMs: 20,
+    reconnectMaxMs: 40,
+  });
+  await rcInsecure.connect();
+  await sleep(150);
+  await rcInsecure.stop();
+  check('非回环 ws://（203.0.113.10）被拦截：webSocketFactory 调用 0 次、getCredential 票据获取 0 次、上报 insecure_ws_rejected 并退避',
+    insecureFactoryCalls === 0 && insecureCredCalls === 0
+    && insecureStatuses.includes('insecure_ws_rejected') && insecureStatuses.includes('reconnect_scheduled'),
+    `factory=${insecureFactoryCalls}, cred=${insecureCredCalls}`);
+
+  let nonWsFactoryCalls = 0;
+  const rcHttpScheme = createRelayClient({
+    getUrl: () => 'http://127.0.0.1:12345/relay',
+    getCredential: () => 'rt_x',
+    bridge: { attachVirtualDevice() {}, detachVirtualDevice() {}, handleVirtualDeviceMessage() {} },
+    webSocketFactory: () => { nonWsFactoryCalls += 1; return null; },
+  });
+  await rcHttpScheme.connect();
+  await sleep(30);
+  await rcHttpScheme.stop();
+  check('非 ws/wss 协议（http://）同样拒绝连接且 webSocketFactory 0 调用', nonWsFactoryCalls === 0);
 
   /* ---------- 6. 静态边界检查 ---------- */
   const rcCode = fs.readFileSync(path.join(ROOT, 'src/relay-client.mjs'), 'utf8');

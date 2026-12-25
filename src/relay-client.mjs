@@ -208,14 +208,35 @@ export function createRelayClient(options = {}) {
     if (oldWs) { try { oldWs.close(); } catch { /* ignore */ } }
 
     let targetUrl = '';
-    let credential = '';
     try {
       targetUrl = String(typeof getUrl === 'function' ? await getUrl() : getUrl || '');
+    } catch (e) {
+      onStatus({ event: 'connect_prepare_failed', detail: String(e && e.message ? e.message : e) });
+      scheduleReconnect('getUrl 失败');
+      return;
+    }
+    if (gen !== generation || closedByUser) return;
+
+    // F03 非回环 WSS 硬门禁：在获取/生成票据与创建 socket 之前检查 URL（不发凭证、不浪费票据、不建连接）
+    let parsedUrl = null;
+    try { parsedUrl = new URL(targetUrl); } catch { parsedUrl = null; }
+    const proto = parsedUrl ? parsedUrl.protocol : '';
+    const hostLower = parsedUrl ? String(parsedUrl.hostname || '').toLowerCase() : '';
+    const isLoopbackHost = hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '[::1]' || hostLower === '::1';
+    const schemeAllowed = proto === 'wss:' || (proto === 'ws:' && isLoopbackHost);
+    if (!parsedUrl || !schemeAllowed) {
+      onStatus({ event: 'insecure_ws_rejected', protocol: proto || 'invalid' });
+      scheduleReconnect('非回环 ws:// 或非 WS 协议已拒绝（需 wss://）');
+      return;
+    }
+
+    let credential = '';
+    try {
       const credRaw = typeof getCredential === 'function' ? await getCredential() : '';
       credential = typeof credRaw === 'string' ? credRaw : (credRaw && (credRaw.relayTicket || credRaw.credential)) || '';
     } catch (e) {
       onStatus({ event: 'connect_prepare_failed', detail: String(e && e.message ? e.message : e) });
-      scheduleReconnect('getUrl/getCredential 失败');
+      scheduleReconnect('getCredential 失败');
       return;
     }
     if (gen !== generation || closedByUser) return;
@@ -304,10 +325,19 @@ export function createRelayClient(options = {}) {
     }
   }
 
+  /** 控制器→Relay 控制帧白名单发送：仅放行 relay_kick_device，离线或超缓冲返回 false，绝不缓存补发 */
+  function sendControl(obj) {
+    if (!obj || typeof obj !== 'object' || obj.type !== 'relay_kick_device' || typeof obj.deviceId !== 'string' || !obj.deviceId) {
+      return false;
+    }
+    return rawSend({ type: 'relay_kick_device', deviceId: obj.deviceId });
+  }
+
   return {
     start,
     connect,
     stop,
+    sendControl,
     get connected() { return connected; },
     get socketOpen() { return socketOpen; },
     get relaySessionId() { return currentRelaySessionId; },

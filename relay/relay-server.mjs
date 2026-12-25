@@ -50,7 +50,8 @@ export function createRelayServer(options = {}) {
 
   const connections = new Set();
   const controllersById = new Map(); // controllerId -> session
-  const devicesById = new Map();      // deviceId -> session（含其绑定的 controllerId）
+  const devicesById = new Map();      // devKey(controllerId, deviceId) -> session（复合键隔离多控制器同名 deviceId）
+  const devKey = (controllerId, deviceId) => String(controllerId) + ':' + String(deviceId);
   const ipCounts = new Map();
   const authFailBuckets = new Map();  // ip -> { count, resetAt }
   const rawSockets = new Set();
@@ -127,12 +128,20 @@ export function createRelayServer(options = {}) {
 
   function buildSnapshotForController(controllerId) {
     const list = [];
-    for (const [deviceId, s] of devicesById.entries()) {
+    for (const s of devicesById.values()) {
       if (s.controllerId === controllerId && s.ws.readyState === WebSocket.OPEN) {
-        list.push({ deviceId, relaySessionId: s.relaySessionId });
+        list.push({ deviceId: s.deviceId, relaySessionId: s.relaySessionId });
       }
     }
     return { type: 'relay_peer_snapshot', devices: list };
+  }
+
+  /** 判断某裸 deviceId 是否仅存在于其它控制器命名空间下（用于保持现有跨命名空间 NOT_BOUND 语义） */
+  function hasDeviceUnderOtherController(deviceId, selfControllerId) {
+    for (const s of devicesById.values()) {
+      if (s.deviceId === deviceId && s.controllerId !== selfControllerId) return true;
+    }
+    return false;
   }
 
   function closeSessionSocket(s, code, reason) {
@@ -141,6 +150,24 @@ export function createRelayServer(options = {}) {
 
   function handleAuthedControllerMessage(s, msg) {
     if (msg.type === 'ping') { sendJson(s.ws, { type: 'pong' }); return; }
+
+    if (msg.type === 'relay_kick_device') {
+      const kickId = typeof msg.deviceId === 'string' ? msg.deviceId : '';
+      if (!kickId) return;
+      const dev = devicesById.get(devKey(s.controllerId, kickId));
+      if (dev && dev.controllerId === s.controllerId && dev.ws.readyState === WebSocket.OPEN) {
+        onEvent('device.kick_requested', { controllerId: s.controllerId, deviceId: kickId });
+        sendJson(dev.ws, { type: 'error', detail: 'device_removed' });
+        closeSessionSocket(dev, 4412, 'device_revoked');
+        return;
+      }
+      if (!dev && hasDeviceUnderOtherController(kickId, s.controllerId)) {
+        onEvent('route.kick_denied_not_bound', { fromController: s.controllerId, deviceId: kickId });
+        sendRouteError(s, kickId, 'NOT_BOUND', '目标设备未绑定到当前控制器会话，拒绝踢线');
+      }
+      return; // 设备已不存在时踢线幂等静默收敛，不发送错误噪声
+    }
+
     if (msg.type !== 'relay_to_device') return; // 忽略未知隧道控制消息，不转发
 
     const deviceId = typeof msg.deviceId === 'string' ? msg.deviceId : '';
@@ -150,9 +177,9 @@ export function createRelayServer(options = {}) {
       return;
     }
 
-    const dev = devicesById.get(deviceId);
-    // 跨控制器越权检查优先：控制器绝不能路由到未绑定在自己名下的设备
-    if (dev && dev.controllerId !== s.controllerId) {
+    const dev = devicesById.get(devKey(s.controllerId, deviceId));
+    // 跨控制器越权检查：本命名空间无此设备但他人名下存在同名/该设备 → NOT_BOUND（控制器绝不能路由到他人设备）
+    if ((dev && dev.controllerId !== s.controllerId) || (!dev && hasDeviceUnderOtherController(deviceId, s.controllerId))) {
       onEvent('route.denied_not_bound', { fromController: s.controllerId, deviceId });
       sendRouteError(s, deviceId, 'NOT_BOUND', '目标设备未绑定到当前控制器会话，拒绝路由');
       return;
@@ -286,15 +313,16 @@ export function createRelayServer(options = {}) {
       onEvent('controller.up', { controllerId: s.controllerId, relaySessionId: s.relaySessionId });
     } else {
       s.deviceId = String(result.deviceId || '');
-      const old = devicesById.get(s.deviceId);
+      const dKey = devKey(s.controllerId, s.deviceId);
+      const old = devicesById.get(dKey);
       if (old && old !== s) {
-        devicesById.delete(s.deviceId);
+        devicesById.delete(dKey);
         old.replaced = true;
         old.closed = true;
         closeSessionSocket(old, 4409, 'replaced_by_new_session');
-        notifyController(old.controllerId, { type: 'relay_peer', event: 'down', deviceId: s.deviceId, relaySessionId: old.relaySessionId });
+        notifyController(old.controllerId, { type: 'relay_peer', event: 'down', deviceId: old.deviceId, relaySessionId: old.relaySessionId });
       }
-      devicesById.set(s.deviceId, s);
+      devicesById.set(dKey, s);
       onEvent('device.up', { deviceId: s.deviceId, controllerId: s.controllerId, relaySessionId: s.relaySessionId });
     }
 
@@ -311,7 +339,7 @@ export function createRelayServer(options = {}) {
       // 控制器处理顺序：先收 snapshot 同步建好全部 vClient，再收各在线设备当前会话的最近 hello 恢复协议版本/能力位。
       // 必须跳过在快照生成后已被替换/关闭的旧会话对象（核对 Map 引用一致），防止把旧会话 hello 发给新会话。
       for (const dev of devicesById.values()) {
-        if (dev.controllerId === s.controllerId && devicesById.get(dev.deviceId) === dev
+        if (dev.controllerId === s.controllerId && devicesById.get(devKey(dev.controllerId, dev.deviceId)) === dev
           && dev.ws.readyState === WebSocket.OPEN) {
           sendSessionHelloToController(s.ws, dev);
         }
@@ -369,9 +397,10 @@ export function createRelayServer(options = {}) {
           onEvent('controller.down', { controllerId: s.controllerId, relaySessionId: s.relaySessionId });
         }
       } else if (s.role === 'device') {
-        // 只有当前 Map 中的会话才允许删除并广播下线（旧顶号 socket 迟到 close 绝不误删新会话）
-        if (devicesById.get(s.deviceId) === s) {
-          devicesById.delete(s.deviceId);
+        // 只有当前 Map 中的会话才允许删除并广播下线（devKey 复合键 + 对象引用核对，旧顶号 socket 迟到 close 绝不误删新会话）
+        const closeDKey = devKey(s.controllerId, s.deviceId);
+        if (devicesById.get(closeDKey) === s) {
+          devicesById.delete(closeDKey);
           notifyController(s.controllerId, { type: 'relay_peer', event: 'down', deviceId: s.deviceId, relaySessionId: s.relaySessionId });
           onEvent('device.down', { deviceId: s.deviceId, relaySessionId: s.relaySessionId });
         }
