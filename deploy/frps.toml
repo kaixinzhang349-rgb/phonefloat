@@ -1,0 +1,13 @@
+# frps.toml —— 放在有公网 IP 的 VPS 上（frp >= 0.52）
+bindPort = 7000
+
+# 必需：让映射出来的 remotePort（如 7010）只监听 127.0.0.1，
+# 不直接对公网开放，只能经 Nginx TLS 反代访问。
+proxyBindAddr = "127.0.0.1"
+
+# 强烈建议设置并同步到 frpc：
+auth.method = "token"
+auth.token = "CHANGE_ME_TO_A_LONG_RANDOM_SECRET"
+
+# 可选：只允许运行 frpc 的办公电脑公网 IP 连接控制端口
+# allowPorts = [{ single = 7010 }]

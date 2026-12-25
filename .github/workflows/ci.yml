@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node-tests:
+    name: Node tests (Ubuntu + headless Chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Show environment
+        run: |
+          node -v
+          which google-chrome || which chromium || which chromium-browser || which microsoft-edge || true
+
+      - name: Server / protocol integration (device channel, pairing, macros, API)
+        run: node tools/device-test.mjs
+
+      - name: UI end-to-end (headless Chrome + simulated phone)
+        run: node tools/ui-v2-test.mjs
+
+      - name: Legacy UI smoke (needs server on 127.0.0.1:5173)
+        run: |
+          node server.mjs &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:5173/health >/dev/null 2>&1 && break
+            sleep 0.3
+          done
+          node tools/smoke.mjs
+
+      # Android APK build is intentionally not gated yet: the client has not been
+      # compiled on a real device by the maintainers. See CONTRIBUTING.md.

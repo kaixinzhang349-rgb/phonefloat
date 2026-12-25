@@ -1,0 +1,15 @@
+.git
+.github
+.gitignore
+.toolchain
+data
+node_modules
+android
+docs
+preview
+tools
+deploy
+*.md
+!README.md
+Dockerfile
+docker-compose.yml

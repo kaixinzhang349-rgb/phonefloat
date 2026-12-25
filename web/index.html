@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>工作台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="7" y="2.5" width="10" height="19" rx="2.6"/>
+            <path d="M10.5 5.4h3"/>
+            <rect x="11.6" y="9.4" width="6.2" height="6.2" rx="1.4" fill="currentColor" stroke="none"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <strong>PhoneFloat</strong>
+          <span>手机浮窗操控台</span>
+        </div>
+      </div>
+      <div class="top-status">
+        <span class="status-pill">
+          <i class="dot" id="connDot" data-state="connecting"></i>
+          <span id="connLabel">连接中…</span>
+        </span>
+        <span class="badge" id="modeBadge">演示</span>
+        <button class="btn-ghost adv-toggle" id="btnAdv" type="button" title="展开 / 收起高级面板">高级</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <!-- 简洁模式：只留最常用的控制 -->
+      <section class="simple-view" id="simpleView" aria-label="简洁控制台">
+        <div class="card simple-status-card">
+          <div class="simple-status-row">
+            <i class="simple-dot" id="simpleDot"></i>
+            <b id="simpleStatus">未连接手机</b>
+            <span class="pill" id="simpleModePill">演示</span>
+          </div>
+          <p class="fine" id="simpleHint">还没连上手机：在手机 App 里填入服务器地址和下方的配对码即可；未连接时按钮只做演示。</p>
+        </div>
+
+        <div class="card simple-pad-card">
+          <div class="simple-grid">
+            <button type="button" class="simple-btn up" id="simpleUp">↑<small>上滑 · 下一条</small></button>
+            <button type="button" class="simple-btn mid" id="simplePause">⏸<small>暂停 / 继续</small></button>
+            <button type="button" class="simple-btn down" id="simpleDown">↓<small>下滑 · 上一条</small></button>
+          </div>
+          <div class="simple-row">
+            <button type="button" class="simple-mini" id="simpleBack">← 返回</button>
+            <button type="button" class="simple-mini" id="simpleHome">⌂ 主页</button>
+            <button type="button" class="simple-mini" id="simpleMute">静音</button>
+            <button type="button" class="simple-mini accent" id="simpleFloat">⧉ 浮窗</button>
+          </div>
+          <div class="simple-vol">
+            <button type="button" class="simple-mini" id="simpleVolDown" aria-label="降低音量">−</button>
+            <input type="range" id="simpleVol" min="0" max="15" value="8" step="1" aria-label="音量">
+            <button type="button" class="simple-mini" id="simpleVolUp" aria-label="提高音量">＋</button>
+            <span class="simple-volnum" id="simpleVolNum">8</span>
+          </div>
+        </div>
+
+        <div class="card simple-pair-card">
+          <div>
+            <div class="simple-label">手机配对码</div>
+            <div class="simple-code" id="simplePairCode">------</div>
+            <div class="simple-expire" id="simplePairExpire">------</div>
+          </div>
+          <div class="simple-pair-actions">
+            <button type="button" class="btn-ghost" id="simpleNewPair">换一个</button>
+            <button type="button" class="btn-ghost" id="simpleCopyPair">复制接入信息</button>
+          </div>
+          <div class="simple-qr">
+            <img id="simpleQr" alt="配对二维码">
+            <span>手机 App 点「扫码配对」扫这个码，不用手输地址和配对码</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 左列：设备画面 + 控件 -->
+      <section class="device-column adv-only">
+        <div class="dock-card">
+          <div id="floatHost">
+            <div class="device-shell" id="deviceShell">
+              <div class="device-top">
+                <span class="device-title">手机画面</span>
+                <div class="device-actions">
+                  <button class="ghost-btn" id="btnBack" type="button" title="返回 (Backspace)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+                    <span>返回</span>
+                  </button>
+                  <button class="ghost-btn" id="btnHome" type="button" title="回到首页">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10.6 12 3.6l8.5 7"/><path d="M5.6 9.3V20a.8.8 0 0 0 .8.8h11.2a.8.8 0 0 0 .8-.8V9.3"/></svg>
+                    <span>主页</span>
+                  </button>
+                  <button class="ghost-btn accent" id="btnFloat" type="button" title="开启置顶浮窗">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="4.2" width="18.4" height="15.6" rx="3"/><rect x="12.2" y="11.2" width="6.4" height="5.8" rx="1.4" fill="currentColor" stroke="none"/></svg>
+                    <span id="btnFloatLabel">浮窗</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="stage" id="stage" tabindex="0" aria-label="手机画面区域：按住拖拽上下滑动，滚轮翻页，右键返回，单击暂停">
+                <div class="phone" id="phone">
+                  <div class="statusbar">
+                    <span class="sb-time">21:07</span>
+                    <span class="sb-right">
+                      <span class="signal"><i></i><i></i><i></i><i></i></span>
+                      <span>5G</span>
+                      <span class="batt"><i></i></span>
+                    </span>
+                  </div>
+
+                  <div class="app-tabs">
+                    <span>关注</span>
+                    <span class="active">推荐</span>
+                    <span>同城</span>
+                  </div>
+
+                  <div class="feed" id="feed">
+                    <div class="feed-track" id="feedTrack"></div>
+                    <div class="paused-flag" aria-hidden="true">
+                      <svg viewBox="0 0 24 24"><path d="M8 5.2v13.6L19.5 12 8 5.2z" fill="currentColor"/></svg>
+                    </div>
+                  </div>
+
+                  <div class="volume-hud" id="volumeHud" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 9.5v5h3.6l4.9 4V5.5l-4.9 4H4z"/><path d="M16 9.2a4 4 0 0 1 0 5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18.6 6.6a7.6 7.6 0 0 1 0 10.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                    <span class="hud-track"><i id="hudFill"></i></span>
+                    <b id="hudNum">8</b>
+                  </div>
+
+                  <div class="toast" id="toast" role="status"></div>
+
+                  <div class="embed-layer" id="embedLayer" hidden>
+                    <iframe id="embedFrame" title="实时投屏（ws-scrcpy）" allow="autoplay"></iframe>
+                  </div>
+
+                  <div class="stealth-cover" id="stealthCover" aria-hidden="true">
+                    <div class="cover-status"><span>21:07</span><span>5G&nbsp;&nbsp;87%</span></div>
+                    <div class="cover-bar">
+                      <i class="xls">X</i>
+                      <b>周报汇总.xlsx</b>
+                      <em>已保存</em>
+                    </div>
+                    <div class="cover-tools"><span>开始</span><span>插入</span><span>数据</span><span>审阅</span></div>
+                    <div class="cover-sheet">
+                      <div class="cover-row cover-colhead"><i></i><span>A</span><span>B</span><span>C</span><span>D</span></div>
+                      <div class="cover-row"><i>1</i><span class="th">模块</span><span class="th">本周进度</span><span class="th">负责人</span><span class="th">风险</span></div>
+                      <div class="cover-row"><i>2</i><span>投放复盘</span><span>82%</span><span>我</span><span>低</span></div>
+                      <div class="cover-row"><i>3</i><span>素材迭代</span><span>67%</span><span>我</span><span class="warn">中</span></div>
+                      <div class="cover-row"><i>4</i><span>竞品跟踪</span><span>100%</span><span>我</span><span>低</span></div>
+                      <div class="cover-row"><i>5</i><span>周报初稿</span><span>45%</span><span>我</span><span>低</span></div>
+                      <div class="cover-row"><i>6</i><span>预算核对</span><span>90%</span><span>我</span><span>低</span></div>
+                      <div class="cover-row"><i>7</i><span>渠道对账</span><span>73%</span><span>我</span><span class="warn">中</span></div>
+                      <div class="cover-row"><i>8</i><span>待办整理</span><span>60%</span><span>我</span><span>低</span></div>
+                      <div class="cover-row"><i>9</i><span></span><span></span><span></span><span></span></div>
+                    </div>
+                    <div class="cover-tabs"><span class="on">本周进度</span><span>Q4目标</span><span>渠道明细</span><span>＋</span></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="vol-strip">
+                <button class="icon-btn" id="volDown" type="button" aria-label="降低音量">−</button>
+                <div class="vol-track">
+                  <div class="vol-fill" id="volFill"></div>
+                  <input type="range" id="volRange" min="0" max="15" value="8" step="1" aria-label="媒体音量">
+                </div>
+                <button class="icon-btn" id="volUp" type="button" aria-label="提高音量">＋</button>
+                <span class="vol-num" id="volNum">8</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="hint-row">拖拽画面上下滑动 · 滚轮翻页 · 右键返回 · 单击暂停 / 继续</p>
+      </section>
+
+      <!-- 右列：说明与设置 -->
+      <aside class="side adv-only">
+        <nav class="tabs" role="tablist" aria-label="功能面板">
+          <button class="tab active" data-tab="devices" type="button">设备</button>
+          <button class="tab" data-tab="automation" type="button">自动化</button>
+          <button class="tab" data-tab="access" type="button">接入</button>
+          <button class="tab" data-tab="help" type="button">场景</button>
+        </nav>
+
+        <!-- 设备 -->
+        <div class="tab-panel active" data-panel="devices">
+          <section class="card">
+            <h3>置顶浮窗</h3>
+            <p>把手机面板变成始终置顶的小窗，放在屏幕角落操作。基于 Document Picture-in-Picture（Chrome / Edge 116+、Firefox 151+）。</p>
+            <div class="row">
+              <button class="btn-primary" id="btnFloatSide" type="button">开启置顶浮窗</button>
+              <button class="btn-ghost" id="btnFocus" type="button">聚焦窗口</button>
+            </div>
+            <p class="fine">不支持时退化为独立小窗；也可用 PowerToys「始终置顶」。</p>
+            <div class="form-grid">
+              <label>浮窗模式
+                <select class="field select" id="floatMode">
+                  <option value="full">完整（手机画面 + 按钮）</option>
+                  <option value="simple">极简（上滑 / 暂停 / 下滑 + 返回 主页）</option>
+                  <option value="mini">迷你（只有上滑 / 下滑）</option>
+                  <option value="bar">横条（一行 ↑ ⏸ ↓，最小）</option>
+                  <option value="custom">自定义（自己勾按钮）</option>
+                </select>
+              </label>
+              <label>未悬停时透明度 <span id="floatFadeVal">25%</span>
+                <input class="field" id="floatOpacity" type="range" min="5" max="100" step="5" value="25">
+              </label>
+            </div>
+            <div class="float-btns" id="floatBtns" hidden></div>
+            <p class="fine">浮窗默认半透明、鼠标移上去（或键盘聚焦）才完全显现；极简 / 迷你模式不显示手机画面，只留几个按钮。</p>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h3>手机设备</h3>
+              <span class="pill" id="deviceCount">0 在线</span>
+            </div>
+            <ul class="device-list" id="deviceList"></ul>
+            <div class="pair-box">
+              <div class="pair-head">
+                <span class="pair-label">新设备配对码</span>
+                <span class="pair-expire" id="pairExpire"></span>
+              </div>
+              <div class="pair-code" id="pairCode">------</div>
+              <div class="pair-qr"><img id="pairQr" alt="配对二维码"><span>手机 App「扫码配对」扫这里</span></div>
+              <div class="row">
+                <button class="btn-primary" id="btnNewPair" type="button">换一个配对码</button>
+                <button class="btn-ghost" id="btnCopyPair" type="button">复制配对信息</button>
+              </div>
+              <p class="fine">手机 App 填「服务器地址 + 这 6 位码」配对，成功后换独立 token 连入。跨网需先用反向隧道把本服务暴露到公网（见「接入」）。</p>
+            </div>
+          </section>
+
+          <section class="card">
+            <h3>实时投屏（可选）</h3>
+            <p>联网设备通道只传指令、不传画面，手机需放在看得见的位置。想投屏时启动 ws-scrcpy，把页面地址填进来嵌入手机区域。</p>
+            <div class="row">
+              <input class="field" id="embedInput" type="url" placeholder="http://127.0.0.1:8000/" spellcheck="false">
+              <button class="btn-ghost" id="embedApply" type="button">嵌入</button>
+              <button class="btn-ghost" id="embedClear" type="button">移除</button>
+            </div>
+            <p class="fine">嵌入后由 ws-scrcpy 页面接管鼠标拖拽；返回 / 主页 / 音量按钮仍可用。</p>
+          </section>
+        </div>
+
+        <!-- 自动化 -->
+        <div class="tab-panel" data-panel="automation">
+          <section class="card">
+            <div class="card-head">
+              <h3>自动浏览</h3>
+              <span class="pill" id="autoStatus">未运行</span>
+            </div>
+            <p>循环上滑刷下一条，可设间隔与随机抖动；由服务端执行，收起页面不中断（设备断开或切换设备会自动停止）。</p>
+            <div class="form-grid">
+              <label>间隔（秒）<input class="field" id="autoInterval" type="number" min="1" max="300" step="1" value="8"></label>
+              <label>抖动（%）<input class="field" id="autoJitter" type="number" min="0" max="50" step="5" value="20"></label>
+              <label>点赞策略（每 N 次赞一下，0=关）<input class="field" id="autoLike" type="number" min="0" max="50" step="1" value="0"></label>
+            </div>
+            <div class="row">
+              <button class="btn-primary" id="btnAuto" type="button">开始自动浏览</button>
+              <span class="count" id="autoCount">已发 0 次</span>
+            </div>
+          </section>
+
+          <section class="card">
+            <h3>快捷指令</h3>
+            <div class="quick-grid">
+              <button class="qbtn" data-quick="swipe-up" type="button">↑ 上滑</button>
+              <button class="qbtn" data-quick="swipe-down" type="button">↓ 下滑</button>
+              <button class="qbtn" data-quick="toggle-pause" type="button">暂停 / 继续</button>
+              <button class="qbtn" data-quick="back" type="button">← 返回</button>
+              <button class="qbtn" data-quick="home" type="button">主页</button>
+              <button class="qbtn" data-quick="mute" type="button">静音</button>
+              <button class="qbtn" data-quick="vol-up" type="button">音量 +</button>
+              <button class="qbtn" data-quick="vol-down" type="button">音量 −</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h3>快捷宏</h3>
+              <span class="pill" id="macroStatus">空闲</span>
+            </div>
+            <ul class="macro-list" id="macroList"></ul>
+            <div class="macro-builder">
+              <div class="builder-title">新建宏（按顺序执行，每步可带等待）</div>
+              <input class="field" id="macroName" type="text" maxlength="30" placeholder="名称，例如：会议模式 / 下拉刷屏">
+              <div class="row wrap">
+                <select class="field select" id="stepAction" aria-label="步骤动作">
+                  <option value="swipe-up">上滑</option>
+                  <option value="swipe-down">下滑</option>
+                  <option value="tap">点击</option>
+                  <option value="back">返回</option>
+                  <option value="home">主页</option>
+                  <option value="volume-up">音量 +1</option>
+                  <option value="volume-down">音量 −1</option>
+                  <option value="set-volume">音量设为</option>
+                </select>
+              </div>
+              <div class="row wrap" id="stepParams">
+                <label class="mini" id="tapXWrap" hidden>X%<input class="field sm" id="stepX" type="number" min="0" max="100" value="50"></label>
+                <label class="mini" id="tapYWrap" hidden>Y%<input class="field sm" id="stepY" type="number" min="0" max="100" value="45"></label>
+                <label class="mini" id="stepVolWrap" hidden>音量<input class="field sm" id="stepVol" type="number" min="0" max="15" value="0"></label>
+                <label class="mini">执行后等待 ms<input class="field sm" id="stepWait" type="number" min="0" max="10000" step="100" value="600"></label>
+                <button class="btn-ghost" id="btnAddStep" type="button">＋ 添加步骤</button>
+              </div>
+              <ol class="step-list" id="stepList"></ol>
+              <div class="row">
+                <button class="btn-primary" id="btnSaveMacro" type="button">保存宏</button>
+                <button class="btn-ghost" id="btnRunDraft" type="button">保存并运行</button>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 接入 -->
+        <div class="tab-panel" data-panel="access">
+          <section class="card">
+            <h3>公网入口（给手机 App 填）</h3>
+            <p>手机跨网访问需要一个入口。在电脑侧起一条反向隧道（frp / rathole / Cloudflare Tunnel / Tailscale 等）指向本服务，把公网地址填在这里，配对时显示。</p>
+            <div class="row">
+              <input class="field" id="publicUrlInput" type="url" placeholder="https://your-domain.example" spellcheck="false">
+              <button class="btn-ghost" id="btnSavePublicUrl" type="button">保存</button>
+            </div>
+            <p class="fine" id="publicUrlHint">留空表示仅本机演示；本服务的网页与接口始终只监听 127.0.0.1。</p>
+          </section>
+
+          <section class="card">
+            <h3>HTTP API</h3>
+            <p>给脚本 / 快捷指令 / 其他办公工具调用：<code>POST /api/command</code>，请求头带 <code>x-api-token</code>。</p>
+            <div class="token-line">
+              <code id="apiToken">—</code>
+              <button class="btn-ghost" id="btnCopyToken" type="button">复制</button>
+              <button class="btn-ghost" id="btnRotateToken" type="button">轮换</button>
+            </div>
+            <pre class="code" id="apiExample">curl -s -X POST http://127.0.0.1:5173/api/command \
+  -H "content-type: application/json" \
+  -H "x-api-token: ..." \
+  -d '{"action":"swipe","dir":"up"}'</pre>
+            <p class="fine">支持 swipe(dir)、tap(x,y 0–1)、back、home、volume(delta)、setVolume(value)、mute；另有 <code>GET /api/status</code>。</p>
+          </section>
+
+          <section class="card">
+            <h3>手机端协议</h3>
+            <p>① <code>POST /api/pair</code> 用 6 位配对码换 token；② <code>ws(s)://域名/device?token=…</code> 建长连接；③ 收 <code>{"type":"cmd",...}</code> 执行后回 <code>{"type":"ack","id":…,"ok":true}</code>，定时回 pong。</p>
+            <p class="fine">Android 工程在仓库 <code>android/</code>；没有真机时可运行 <code>node tools/sim-phone.mjs</code> 模拟一台手机联调。</p>
+          </section>
+        </div>
+
+        <!-- 场景 -->
+        <div class="tab-panel" data-panel="help">
+          <section class="card">
+            <h3>按人群怎么用</h3>
+            <div class="persona-grid">
+              <div class="persona"><b>摸鱼党</b><span>手机开热点或联网接入，控制台切到置顶浮窗放桌角；老板键 <code>`</code> 秒切表格；静音 + 暂停一条龙。</span></div>
+              <div class="persona"><b>内容 / 运营</b><span>「自动浏览」设间隔与抖动挂着上滑；「快捷宏」拼「上滑 × N + 点击点赞位（约 X 93%, Y 63%）」组合。</span></div>
+              <div class="persona"><b>会议 / 专注</b><span>一键「会议模式」静音并暂停；快捷指令里的静音、返回、主页可盲点；快捷键 <code>+/-</code>、空格、Backspace。</span></div>
+              <div class="persona"><b>多设备 / 开发</b><span>设备列表里切换工作机 / 备用机；HTTP API 接自己的脚本、定时器或机器人；新桌宠看板直接读 <code>/api/status</code>。</span></div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h3>快捷键（可自定义）</h3>
+              <button class="btn-ghost" id="btnResetHotkeys" type="button">恢复默认</button>
+            </div>
+            <p class="fine">点「改键」后直接按想设的键（方向键、字母、Ctrl+字母都可以）；按 Esc 取消。设置保存在本机浏览器。</p>
+            <div class="hk-list" id="hkList"></div>
+          </section>
+        </div>
+
+        <section class="card log-card">
+          <div class="card-head">
+            <h3>事件日志</h3>
+            <span class="pill" id="transportPill">演示</span>
+          </div>
+          <ul class="log" id="logList"></ul>
+        </section>
+      </aside>
+    </main>
+  </div>
+  <script src="vendor/qrcode.js"></script>
+  <script src="app.js"></script>
+  <script src="office.js"></script>
+</body>
+</html>

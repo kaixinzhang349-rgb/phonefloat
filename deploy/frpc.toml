@@ -1,0 +1,13 @@
+# frpc.toml —— 放在运行 PhoneFloat 的办公电脑上（只需出站网络）
+serverAddr = "YOUR_VPS_PUBLIC_IP"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "CHANGE_ME_TO_A_LONG_RANDOM_SECRET"
+
+[[proxies]]
+name = "phonefloat"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 5173
+remotePort = 7010

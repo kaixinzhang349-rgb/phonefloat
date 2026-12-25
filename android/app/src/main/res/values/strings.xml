@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneFloat</string>
+    <string name="acc_label">PhoneFloat 手机端</string>
+    <string name="acc_desc">允许 PhoneFloat 在手机上模拟滑动与点击（由你电脑上的控制台下发指令）。</string>
+</resources>

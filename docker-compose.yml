@@ -1,0 +1,13 @@
+services:
+  phonefloat:
+    build: .
+    image: phonefloat:0.2.1
+    restart: unless-stopped
+    ports:
+      # 只绑宿主机回环：公网只能通过 Nginx 反代 /api/pair 与 /device（见 deploy/）
+      - "127.0.0.1:5173:5173"
+    volumes:
+      - phonefloat-data:/data
+
+volumes:
+  phonefloat-data:

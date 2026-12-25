@@ -1,0 +1,404 @@
+# PhoneFloat 2.0 · 办公室手机浮窗工作台
+
+在电脑上用**网页 / 置顶浮窗**，以鼠标操控 Android 手机：抖音上下滑、暂停/继续、返回、主页、调音量；支持**手机只联网**（无需同 Wi-Fi / 热点 / USB / 蓝牙）、**多设备**、**自动浏览**、**自定义快捷宏**与 **HTTP API**。演示模式零依赖，仅需 Node.js 18+（当前在 Node 22 验证；`tools/sim-phone.mjs` 与测试用到 Node 22 内置 WebSocket，需 Node 22+）。
+
+> 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议）。
+
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths and protocols are tested (23 + 17 + 18 checks); the Android client is **source only** and has not been compiled or device-tested by the maintainers yet. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+
+## 和其他项目的关系（不是什么“新发明”，是一套取舍）
+
+| 项目 | 形态 | PhoneFloat 的差异 |
+| --- | --- | --- |
+| scrcpy / ws-scrcpy | ADB 投屏到桌面或浏览器，全画面 + 键鼠 | 需要 USB / ADB / 同网段或热点；PhoneFloat 不要 ADB、不要同网，不传画面 |
+| ScrcpyOverWebRTC 等云端方案 | scrcpy + WebRTC，浏览器直控、多机矩阵 | 功能更全也更重（Agent/ADB/TURN）；PhoneFloat 只做 KB 级指令，手机仅装一个白名单小 App |
+| droidVNC-NG | 免 root Android VNC 服务 + 内置 noVNC | 全屏 VNC 流量、GPLv3；PhoneFloat 无截图/无视频、权限更小，偏办公低调体验与宏自动化 |
+| RustDesk / AirDroid / 向日葵 | 远程桌面或带账号云中转的完整产品 | 重、有账号/云/订阅；PhoneFloat 自托管、无账号、单文件服务、无需联网到第三方 |
+| AutoX.js / MacroDroid / Tasker | 手机本地自动化脚本 | 它们在手机里自己跑脚本；PhoneFloat 是电脑鼠标实时下发 + 浮窗 + 服务端调度 |
+
+**定位**：只要上下滑、暂停、返回、调音量这类简单触控时，“不传画面”的极简指令通道更轻、权限更小、更低调。要完整投屏请用 scrcpy 系。
+
+| 2.0 设备与配对 | 2.0 自动化（自动浏览 / 快捷指令 / 宏） |
+| --- | --- |
+| ![控制台](preview/main.png) | ![自动化](preview/automation.png) |
+
+## 三种后端（自动选择）
+
+| 后端 | 触发条件 | 链路 | 适用 |
+| --- | --- | --- | --- |
+| **device（2.0 新增）** | 手机 App 连上 `/device` | 浏览器 → 电脑 `server.mjs` → 公网入口（反向隧道 / 组网）→ 手机 App 无障碍手势 | 手机只联网、电脑当服务器；只做滑动/暂停等极简控制，不传画面 |
+| **adb（1.x）** | `--adb` 且电脑检测到设备 | `adb shell input` → USB / 热点 / 蓝牙 PAN / 以太网 | 真机 + 可叠加 ws-scrcpy 投屏；隔离/延迟按 §连接 |
+| **mock（默认）** | 无设备连接 | 无（页面内模拟信息流） | 演示、自动测试 |
+
+## 2.0 新增功能（按办公人群）
+
+- **摸鱼党**：置顶浮窗、中性标题「工作台」、老板键 `` ` `` / `~` / `Esc` 秒切「周报汇总.xlsx」、一键静音 / 暂停、手机端不截屏不扫码。
+- **内容 / 运营**：**自动浏览**（循环上滑，间隔 1–300s、抖动 0–50%，服务端执行、计数、可停）；**快捷指令** 8 个（上/下滑、暂停、返回、主页、静音、音量±）；**快捷宏** 可拼「上滑 × N + 点赞位点击（X 93%, Y 63%）+ 等待」。
+- **会议 / 专注**：内置宏「会议模式（静音+暂停）」「一键静音」「返回桌面」「刷两条 + 暂停」；全局快捷键 `↑/↓`、`Backspace`、`+/-`、空格、`` ` ``。
+- **多设备 / 开发**：设备列表（在线状态、当前设备、选用、改名、移除）；6 位配对码（10 分钟有效、用后轮换、1 分钟最多失败 8 次）；设备 token 仅存 SHA-256；**HTTP API** `POST /api/command` + `GET /api/status`（`x-api-token`）。
+- **手机只联网**：Android App 主动出站连 `wss://…/device`，手机不开放端口；不需要热点、USB、蓝牙、ADB；数据走自己的 4G/5G。
+
+![场景与接入](preview/float.png)
+
+## 快速开始（本机演示，30 秒）
+
+```bash
+cd phonefloat
+node server.mjs          # http://127.0.0.1:5173
+```
+
+1. 打开 <http://127.0.0.1:5173>：默认是**简洁模式**——状态 + 三个大按钮（上滑 / 暂停 / 下滑）+ 返回 / 主页 / 静音 / 浮窗 + 音量条 + 配对码。右上角「**高级**」展开完整面板：左列手机画面，「设备 / 自动化 / 接入 / 场景」四个页签在右列；也可以直接 `?tab=automation` 等参数直达。
+2. 不接手机也能点：拖拽上/下滑、滚轮、右键返回、单击暂停、音量条、老板键、浮窗都走演示后端（mock）。
+3. **手机扫码配对**：手机 App 点「扫码配对（扫电脑上的二维码）」，扫简洁页 / 设备页的二维码即可自动读入地址+配对码并配对（二维码内容 `phonefloat://pair?server=…&code=…`；系统扫码器扫到也能打开 App）。或者手动填：
+4. 想模拟一台「只联网的手机」：复制「设备」页的配对码（或启动日志里的配对码），另开终端：
+
+```bash
+node tools/sim-phone.mjs --server http://127.0.0.1:5173 --code <配对码> --name 备用机
+```
+
+> 模拟手机用到 Node 22+ 内置的 WebSocket。Node 18/20 上它会提示改用 Node 22 运行（`server.mjs` 本身在 Node 18 可跑）。
+
+顶部徽标变成「联网设备」，右上角设备列表出现「备用机 · 在线 · 当前」，所有指令都会打到它并等待 ack。按住拖拽 / 自动化页的按钮 / 宏都会真实下发。
+
+## 接入真 Android 手机（手机只联网 + 反向隧道）
+
+> ⚠️ **不要把 `server.mjs` 的 5173 端口直接暴露公网**：`/`、`/ws`、`/api/command` 是本机管理面，没有登录。公网入口**只反代 `/api/pair` 和 `/device` 两个路径**（下面 Nginx 示例已按这个限制配置）。
+
+以 VPS + frp + Nginx 为例（≈10 分钟）：
+
+```toml
+# ① VPS：frps.toml
+bindPort = 7000
+proxyBindAddr = "127.0.0.1"     # 关键：映射端口只绑本机，公网只能走 Nginx 443
+
+# ② 办公电脑：frpc.toml（只需出站）
+serverAddr = "你的VPS公网IP"
+serverPort = 7000
+[[proxies]]
+name = "phonefloat"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 5173
+remotePort = 7010
+```
+
+```nginx
+# ③ VPS：Nginx 只放行配对 + 设备通道（TLS 用 Let's Encrypt）
+server {
+  listen 443 ssl http2;
+  server_name pf.example.com;
+  # ssl_certificate ...; ssl_certificate_key ...;
+
+  location = /api/pair { proxy_pass http://127.0.0.1:7010; proxy_set_header Host $host; }
+  location = /device {
+    proxy_pass http://127.0.0.1:7010;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 3600s;
+  }
+  location / { return 403; }   # 控制台、/ws、/api/command 绝不公开
+}
+```
+
+1. 手机安装 `android/` 构建的 APK（见 [android/README.md](android/README.md)；本机无 Android SDK，未实际编译，协议已用模拟设备验证）。
+2. App 填服务器地址 `https://pf.example.com` + 控制台「设备」页的 6 位配对码 → 配对并连接；按 App 指引开无障碍（Android 13+ 侧载需「允许受限设置」）、自启动/电池白名单；保持亮屏解锁 + 抖音在前台。
+3. 控制台设备列表出现手机 → 在线 · 当前；在「自动化」或手机面板上点「↑ 上滑 / 暂停」即真实生效。
+4. 控制台「接入」页可保存公网地址（只用于提示/复制配对信息）。手机端流量走自己的 4G/5G；电脑流量走公司宽带；只有 TLS 指令经你的中转。
+
+**没服务器/不想买 VPS 的替代**：Tailscale / ZeroTier 组网（手机与电脑同一虚拟网，App 地址填电脑的虚拟 IP + 端口，需电脑能装客户端）；Cloudflare Tunnel（电脑出站，域名映射 `/api/pair` 与 `/device`，国内链路波动大）。**只有电脑在家庭宽带且有公网 IPv6/IPv4** 时才可能手机直连电脑，办公网内基本不成立。
+
+### Docker 与部署模板（可选）
+
+```bash
+docker compose up -d --build     # 默认只绑 127.0.0.1:5173，数据存 phonefloat-data 卷
+docker compose logs -f phonefloat
+```
+
+- `Dockerfile` 基于 `node:22-alpine`，零 `npm install`；`DATA_DIR=/data`、`HOST=0.0.0.0` 仅用于容器内部。
+- `docker-compose.yml` 端口映射固定为 `127.0.0.1:5173:5173`，**不要**改成 `0.0.0.0` 暴露到办公局域网/公网。
+- `deploy/frps.toml`、`deploy/frpc.toml`、`deploy/nginx-phonefloat.conf` 是跨网入口模板：frps 必须 `proxyBindAddr="127.0.0.1"` + `auth.token`，Nginx 只放行 `POST /api/pair` 与 `/device`（其余 403），TLS 证书用 Let's Encrypt 等自备。
+- 免服务器替代：Tailscale / ZeroTier 组网（手机与电脑加入同一虚拟网，App 地址填电脑虚拟 IP 的 `http://…:5173`，需要电脑可装客户端）。
+- CI 在 `.github/workflows/ci.yml`：Ubuntu + Node 22 跑 `device-test`、`ui-v2-test`、`smoke`；Android 构建暂未纳入门禁（客户端尚未实机编译验证）。
+
+## 自动化规则与协议
+
+- 快捷指令（`action`）：`swipe`（`dir: up|down`）、`tap`（`x,y` 0–1）、`back`、`home`、`volume`（`delta: ±1`）、`setVolume`（`value`）、`mute`。
+- 自动浏览：`{type:'runAuto', intervalSec:1..300, jitterPct:0..50, likeEvery:0..50}` / `{type:'stopAuto'}`；`likeEvery=N` 表示每 N 次上滑在点赞位（93%,63%）点一次，0=关；服务端 setTimeout 递归，间隔随机抖动；设备离线/切换设备自动停；计数广播 `routine`（count / likes / likeEvery）。
+- 宏：最多 20 步、每步 `waitMs 0..10000`；`saveMacro {macro, run}` / `runMacro {id}` / `duplicateMacro {id}` / `moveMacro {id, dir: up|down}` / `deleteMacro {id}`；内置宏不可删（但可复制副本后再改/删）；运行中 `routine.macro` 广播进度。数据持久化在 `data/config.json`（可用 `DATA_DIR` 改）。
+- 浏览器 `/ws`：`hello` → `hello/state`；`cmd` → `ack`；`selectDevice`、`renameDevice`、`forgetDevice`、`newPairCode`、`rotateApiToken`、`setPublicUrl`、`runAuto`、`stopAuto`、`saveMacro`、`runMacro`、`duplicateMacro`、`moveMacro`、`deleteMacro`；服务端主动推 `state/pair/macros/routine/event`。
+- 设备 `/device?token=`：`welcome/ping/cmd` ←→ `hello/pong/volume/ack`；错误 token 返回 401；45 秒无消息断开；同设备重复连接顶掉旧连接。
+- HTTP（除 `/api/pair`、`/health` 外都要 `x-api-token`）：`POST /api/pair {code,name,model,platform}` → `{deviceId,token}`；`POST /api/command` → `{ok,action,detail}`；`GET /api/status`（含宏摘要）；`GET /api/macros`；`POST /api/macros/run {id}`；`POST /api/auto {action:'start'|'stop', intervalSec, jitterPct, likeEvery}`；`POST /api/token/rotate`（返回新 token，旧的立即失效）；`GET /health`（无敏感字段）。
+- 审计日志：事件、HTTP 指令、配对、token 轮换等都会追加一行 JSON 到 `<DATA_DIR>/audit.jsonl`（不含 token / 设备凭据）。
+- 隐私边界：设备端只存 token；服务端只存 token 的 SHA-256；服务端会把 API token、配对码通过本机 `/ws` 发给**本机控制的浏览器**——不要把 `/ws` 暴露公网。
+
+```bash
+# HTTP API 示例
+curl -s -X POST http://127.0.0.1:5173/api/command \
+  -H "content-type: application/json" -H "x-api-token: <接入页的 token>" \
+  -d '{"action":"swipe","dir":"up"}'
+```
+
+## 测试与当前状态
+
+| 命令 | 覆盖 | 最近结果（2026-12-24） |
+| --- | --- | --- |
+| `node tools/device-test.mjs` | 临时服务 + 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、双设备选择、指令/acK、音量、宏、自动浏览（含点赞策略）、宏复制/排序、HTTP API 扩展、token 轮换、审计日志、持久化哈希、离线回退、旧 token 重连 | **33/33 PASS** |
+| `node tools/smoke.mjs` | 无头 Chrome CDP：v1 交互 + 老板键 + Document PiP（需先 `node server.mjs`） | **18/18 PASS** |
+| `node tools/ui-v2-test.mjs` | 无头 Chrome + 真实服务 + 模拟手机：设备列表/当前、快捷指令、静音、自动浏览计数、宏构建器、日志、零控制台报错 | **17/17 PASS** |
+
+- **已验证**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、自定义宏、HTTP API、Web 界面 + 浮窗 + 老板键、无头浏览器端到端。
+- **未验证**：真实 Android 手机安装与无障碍手势（debug APK 已在本机用 Gradle 8.9 + JDK 17 + SDK 34 编译成功，2026-12-24，`app-debug.apk` 1.37 MB，未真机验证）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路；真实网络下延迟。
+- 兼容：桌面 Chrome/Edge 116+（PiP）；Firefox 151+ 部分；Safari 不支持 PiP（有独立小窗退化 `?float=1`）。手机端 minSdk 26（Android 8.0+），无障碍手势 API 24+。
+
+## 目录结构
+
+```
+phonefloat/
+├─ server.mjs              # 零依赖服务：mock / adb / device 三后端、配对、设备、自动浏览、宏、HTTP API
+├─ package.json            # Node >=18；scripts: start / test / test:ui / test:smoke / test:all / sim
+├─ README.md · LICENSE (MIT) · CHANGELOG.md · SECURITY.md · CONTRIBUTING.md · THIRD_PARTY_NOTICES.md
+├─ Dockerfile · docker-compose.yml · .dockerignore · .gitignore
+├─ .github/workflows/ci.yml  # Ubuntu + Node 22：device-test / ui-v2-test / smoke
+├─ deploy/
+│  ├─ frps.toml / frpc.toml          # 反向隧道（VPS + 办公电脑）
+│  └─ nginx-phonefloat.conf          # 公网只放 /api/pair 与 /device
+├─ docs/
+│  ├─ 方案梳理.md           # 需求/方案对比/隔离/风险/路线（v1.0）
+│  └─ 功能矩阵.md           # 2.0 功能 × 人群 × 部署/协议速查
+├─ android/                # 手机端 Kotlin 工程（未编译验证，见 android/README.md）
+├─ web/
+│  ├─ index.html           # 控制台 + 四页签（设备/自动化/接入/场景）+ 伪装表格
+│  ├─ style.css            # 深色 UI + 模拟信息流 + 浮窗 + 2.0 组件
+│  ├─ app.js               # v1 交互（手势/音量/浮窗/老板键）+ window.PF
+│  └─ office.js            # 2.0 扩展：设备/配对/自动浏览/宏/接入
+├─ tools/
+│  ├─ sim-phone.mjs        # 模拟手机（配对 + /device + 自动 ack）
+│  ├─ device-test.mjs      # 服务端集成测试（23 项）
+│  ├─ smoke.mjs            # v1 界面冒烟（18 项，需 5173 服务在跑）
+│  └─ ui-v2-test.mjs       # v2 界面端到端（17 项）
+├─ preview/                # main.png / automation.png / float.png / stealth.png
+└─ data/config.json        # 运行时生成（gitignore）：设备 token 哈希、宏、apiToken、公网地址
+```
+
+## 安全与合规（先读）
+
+完整威胁模型、部署红线与漏洞报告方式见 **[SECURITY.md](SECURITY.md)**。最基本的四条：
+
+1. `/`、`/ws`、`/api/command`、`/api/status` **没有登录**，只留 `127.0.0.1`；公网入口只反代 `POST /api/pair` 与 `/device`（Nginx 模板其余一律 403）。
+2. 配对码 6 位 + 10 分钟过期 + 用后自动轮换 + 失败限速（8 次/分钟 → 429）；高对抗环境请加 VPN/访问控制或改用组网。
+3. `data/config.json` 含明文 API token 与设备 token 哈希，已加入 `.gitignore`；不要提交、不要随包分发；换 token 可删除对应字段/设备后重启。
+4. 仅用于你拥有或获授权的设备，遵守公司 IT 规定；老板键/低调模式只隐藏本机界面，不会隐藏电脑到中转服务器的那条 TLS 连接。
+
+## 已知边界（2.0 重点）
+
+- 联网设备通道**没有画面回传**（只看你眼前的手机）；要看投屏请走 ws-scrcpy 嵌入（设备通道下仍可用本页按钮）。
+- 手机端无障碍/保活是最大变数：侧载受限设置、厂商杀后台、锁屏、无障碍被系统关都会让 `ack` 变 false 或设备离线；手机端会带原因，控制台日志会显示「失败：…」。
+- 公网部署必须按上面 Nginx 只放 `/api/pair` 与 `/device`；直接映射 5173 等于把无鉴权的控制台/API 放公网。frp 的 `proxyBindAddr` 要设 `127.0.0.1`，VPS 防火墙不要放行 7010。
+- 配对码 6 位 + 失败限速（8 次/分钟）+ 10 分钟过期，仍属轻量防暴力，不是企业级认证；高安全场景换长随机码或前置 VPN/组网。
+- `android/` 代码**未经编译验证**（无 Android Studio/SDK 环境）；若 Gradle 版本不匹配，按 Android Studio 提示调整 AGP/Kotlin/Gradle 版本即可。
+- 后端仍是单进程内存态（在线设备、pending、自动浏览/宏运行态）；重启服务后设备会重连、token/宏/设置仍在。
+
+## 开源发布清单 / Roadmap
+
+**发 v0.2.0 GitHub Release 之前**
+
+- [x] 编译 `android/`（2026-12-24：Gradle 8.9 + JDK 17 + SDK 34，命令行 `gradle assembleDebug` 成功，BUILD SUCCESSFUL）；**仍待真机装 APK 验证**：配对 → 无障碍（Android 13+ 允许受限设置）→ 滑动/暂停/音量/返回；记录机型与 ROM 差异。
+- [ ] 录制 15–30 秒演示 GIF（浮窗上滑/暂停、自动浏览、宏、老板键、手机端配对），放 README 首屏。
+- [ ] 建 repo 后补上仓库 URL、`SECURITY.md` 的私下报告渠道与 README 克隆命令。
+- [ ] `git add` 前确认 `data/` 未被跟踪（`.gitignore` 已覆盖），检查无 token / VPS IP 泄漏。
+- [ ] （可选）发布 Docker 镜像 / Release 附带 debug APK 与 SHA-256；确认 GitHub Actions 绿灯。
+- [ ] （可选）英文 README（顶部已有 English overview）、演示页或短文档站。
+
+**后续功能**
+
+- 宏编辑/排序/复制；定时计划（cron 表达式）与 Webhook 触发；自动浏览的随机暂停/点赞策略。
+- 管理页可选口令（仅当必须给局域网共享控制台时）；API token 轮换 UI；审计日志落盘。
+- Android：快速设置磁贴、前台保活优化、可选低帧率预览（明确征得同意后再做）、多语言。
+- 官方 ws-scrcpy 一键接入预设；Tailscale / Cloudflare Tunnel 一键脚本。
+- iOS 不支持（系统限制），不在 roadmap 主线。
+
+## 同网 / ADB 路线（USB、热点、蓝牙、隔离）
+
+以下 1.x 的连接/隔离资料继续可用：ADB 后端与 device 后端共用同一套指令与宏（ADB 下也可用自动浏览/宏）。选哪种看「能不能插线 / 要不要看真实画面 / 是否必须隔离公司网」，完整对比见 `docs/方案梳理.md`。
+
+### 不插线的热点方案（Android 11+，无需 USB）
+
+**电脑开热点、手机连**是可行的：双方落在 `192.168.137.0/24` 这个私有网段，ADB / scrcpy 只走热点内部，不碰公司 Wi-Fi。但要想清楚**手机刷抖音的互联网从哪来**：
+
+- 电脑热点默认把上游（公司网）通过 ICS/NAT 共享给手机 → 手机所有上网都从电脑出去，公司出口/防火墙看到的是「电脑 IP 在访问抖音」，还顺带把私人手机的流量接进了公司网。最不安全，也常被公司规定禁止。
+- 更干净：让手机连热点但**不走它上网**（用自己 4G/5G）。部分机型需要在 Wi-Fi 静态 IP 里填一个不可达网关或关掉「智能切换移动数据/WLAN 助理」，否则断网时手机可能自动踢掉 Wi-Fi，ADB 跟着掉。
+- 反过来 **手机开热点、电脑连**通常最省心（前提：电脑用网线，另有一块 Wi-Fi 网卡）：手机天然用自己的流量，电脑上网仍走有线默认路由，公司网络完全看不到手机流量。
+
+配对步骤（电脑热点已开、手机已连上）：
+
+```bash
+# 手机：设置 → 开发者选项 → 无线调试 → 使用配对码配对设备，记下 IP、配对端口和 6 位码
+adb pair 192.168.137.x:配对端口      # 输入 6 位配对码
+# 配对成功后，看无线调试主页上的「IP 地址和端口」（和配对端口不是同一个）
+adb connect 192.168.137.x:调试端口
+adb devices                          # 出现 192.168.137.x:调试端口 device 即可
+node server.mjs --adb
+```
+
+注意事项：
+
+- 电脑需要可用的 Wi-Fi 网卡；组策略/MDM/安全软件可能禁用移动热点或 ICS。上游用**网线**最稳，Wi-Fi 共享 Wi-Fi 在部分网卡上不稳或掉线。
+- 关闭「没有设备连接时自动关闭移动热点」；频段优先 5GHz（延迟低，且信号穿墙弱、SSID 不那么容易被隔壁看到）；SSID 改成中性名字。注意：热点 SSID 仍在广播，附近扫描 Wi-Fi 的人能看到。
+- 无线调试的端口每次重开/重启都会变，配对的仍是同一台电脑时只需按新端口重新 `adb connect`；无线调试关闭或手机重启后要重新打开。
+- Android 11 以下没有配对码界面，无线调试必须先用 USB 执行一次 `adb tcpip 5555`（或 root），做不到纯无线。
+- 小米/红米等系统做 `input` 注入可能需要额外开「USB 调试（安全设置）」；各厂商省电策略可能杀掉后台导致连接断开。
+- 若这台电脑常开全局 VPN / 代理（TUN 模式），去手机网段的 ADB 流量可能被路由劫持导致连上就断；需加走本地子网的路由或关掉 VPN。
+- 手机连着热点时若把电脑网络共享给它，手机放锁屏也仍在用公司网；务必确认手机没有在后台同步相册/更新，别把私人数据倒进公司出口。
+
+### 蓝牙 PAN（备选，只适合低频指令）
+
+蓝牙也能当“网线”，但分两种用法，别混：
+
+- **蓝牙个人局域网（BTPAN / 蓝牙网络共享）**：手机开「蓝牙网络共享」，Windows 配对后在 `设置 → 蓝牙和设备 → 设备 → 其他设备 → 手机 → 个人局域网 (PAN) → 加入 → 接入点 → 连接` 加入手机 PAN。手机当网关（电脑侧 `ipconfig` 看「蓝牙网络连接」的默认网关，常见 `192.168.44.1`），电脑拿到同网段地址；手机上网仍走它自己的 4G/5G，不经过公司网络、也没有 Wi-Fi SSID 可扫。PC 上网仍走以太网（用 `route print` 确认默认路由）。
+- **蓝牙 HID（把电脑鼠标当蓝牙鼠标给手机）**：Windows 不能当蓝牙 HID 外设，普通 PC 鼠标无法直接变手机鼠标；即使收到鼠标，抖音这类触摸流也不能可靠滑动。不可行。
+
+蓝牙 PAN 上跑 ADB：
+
+- Android 11+ 可先试「无线调试」：若启用后界面能给出蓝牙网段的 IP 与端口，直接 `adb pair` / `adb connect`；不少机型要求先连上 Wi-Fi/以太网才能开无线调试，这条不保证成功。
+- 稳妥做法要一次性 USB（或 root）：`adb tcpip 5555` 后拔线，加入 PAN，再 `adb connect <手机PAN地址>:5555`；重启手机后失效需重新执行。仅靠蓝牙 PAN 且完全不插 USB，非 root 机型多半走不通。
+- 带宽现实：蓝牙 PAN 实测吞吐约 0.5–1.5 Mbps、延迟与抖动明显。ADB 指令（滑动/点击/音量）很轻，够用；scrcpy 画面需降到 `640` 分辨率、约 `800K` 码率、10fps 左右才勉强流畅，刷抖音基本是幻灯片，不适合浮窗看视频。
+- 其他坑：蓝牙耳机占着带宽时更慢；部分 Windows 蓝牙驱动 PAN 会断；手机通知栏会常驻「蓝牙网络共享已连接」；电脑必须带蓝牙且没被公司策略禁用；手机锁屏/省电可能断开。
+
+### 完全隔离：手机走自己流量、电脑走自己宽带
+
+目标：手机公网只走 4G/5G，电脑公网只走公司网线，两者之间只保留一条本地控制链路，互不转发上网流量。
+
+- **正确拓扑：手机当网关（开热点 / 蓝牙网络共享），电脑当客户端。** 不要用电脑热点共享宽带给手机——ICS 天生 NAT，手机流量会被转进公司网，做不到隔离。
+- 手机侧：保持移动数据开启；不要连公司 Wi-Fi（开热点本身即 AP，不需要连 Wi-Fi）；关闭「WLAN 助理 / 智能切换移动数据 / 双网加速」；热点改 5GHz、中性 SSID，关闭「无设备时自动关闭」；最好插着充电。
+- 电脑侧（需要有线 + 另一块 Wi-Fi 网卡）：工作网继续走以太网，Wi-Fi 连手机热点；把这块 Wi-Fi 的默认出口废掉，只留同网段直连：
+  - 简单做法：把该 Wi-Fi 设为「按流量计费」，并把接口跃点数调高：`Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric 999`，然后 `route print` 确认 `0.0.0.0/0` 仍只指向以太网。
+  - 彻底做法：记下当前 IP 后改成静态 IP（掩码 `255.255.255.0`、**网关留空、DNS 留空**），这样 Wi-Fi 上连默认路由都不会生成，PC 绝无可能借手机流量上网。
+- 验证隔离：PC 浏览器查到的公网 IP 仍是公司出口；手机关掉 Wi-Fi 后查到的公网 IP 是运营商；`adb devices` 里能看到 `192.168.x.x:端口`。
+- 残余痕迹（数据面隔离 ≠ 终端无痕）：手机热点 SSID 仍会广播（5GHz 穿墙弱、降低被扫到的概率）、手机通知栏显示热点已连接、Windows 会多一个 Wi-Fi 连接/网络配置文件、公司 EDR/网络准入可能记录多网卡或热点/蓝牙配对。电脑若只有一块 Wi-Fi 网卡，无法同时保留公司网，改用 USB 或蓝牙 PAN / Wi-Fi Direct。
+- 隔离度排序：**USB**（只走 ADB，零网络共享）> **手机热点 → 电脑第二网卡 + 路由收紧** ≈ **蓝牙 PAN**（慢）≈ Wi-Fi Direct P2P（需第三方工具）≫ **电脑热点 ICS**（不隔离）。
+
+## 快速开始
+
+```bash
+cd phonefloat
+node server.mjs
+```
+
+打开 <http://127.0.0.1:5173>：
+
+1. 先在手机画面上试试：按住拖拽上下滑、滚轮翻页、右键返回、单击暂停。
+2. 点顶部「浮窗」或右侧「开启置顶浮窗」，手机面板会变成一个始终置顶的小窗口（Chrome / Edge 116+，Firefox 151+；Safari 不支持，会自动退化用独立小窗）。
+3. 手机音量用面板下方的 `−` / `+` 或滑条调节。
+
+> 端口可用 `PORT=8080 node server.mjs` 改；服务默认只监听 `127.0.0.1`。
+
+## 接真机（ADB 控制模式）
+
+前提：电脑有 `adb`（Android SDK Platform Tools），手机开启「开发者选项 → USB 调试」，用数据线（或同一局域网无线调试）连上电脑并在手机上允许此电脑。
+
+```bash
+node server.mjs --adb
+```
+
+- 服务启动时会执行 `adb devices`、`wm size`、读取型号与媒体音量；手机端不要停留在支付/银行等敏感页面。
+- 手势映射：向上拖 = 下一条（`input swipe` 从屏幕 74% 滑到 28%）；向下拖 = 上一条；轻点 = `tap`；右键/Backspace/返回按钮 = `keyevent 4`；主页 = `keyevent 3`；音量 ± 与滑条 = `cmd media_session volume --stream 3 --set N`。
+- ADB 模式**不含画面流**，此时手机区域仍显示演示信息流。要真实画面，接着看下一节。
+
+## 接入真实画面（ws-scrcpy）
+
+1. 另行启动 [ws-scrcpy](https://github.com/NetrisTV/ws-scrcpy) 或 ws-scrcpy-web（默认在 `http://127.0.0.1:8000`）。
+2. 在控制台右侧「实时投屏（可选）」填入其地址并点「嵌入」。
+3. 嵌入后，鼠标拖拽/点击由 iframe 里的 ws-scrcpy 页面直接接管（它自己会向手机发触摸事件）；本页的返回 / 主页 / 音量 `−` / `+` 仍会通过 `/ws` 走 ADB 注入。
+4. 当服务以 `--adb` 运行时这些按钮才对真机生效；演示模式下只是回执与日志。
+
+也可以直接带参数打开：`http://127.0.0.1:5173/?embed=http://127.0.0.1:8000/`。
+
+## 摸鱼模式（低调使用）
+
+- **老板键 `` ` ``（反引号）/ `~` / `Esc`**：一键把手机画面换成「周报汇总.xlsx」表格，同时冻结播放、停掉手势、隐藏音量条和控制按钮；再按一次恢复。浏览器标签与浮窗标题统一为「工作台」。截图见 `preview/stealth.png`。
+- **用浮窗而不是大面板**：置顶小窗约 330px 宽，放在屏幕角落像一列便签；浮窗里的标题栏名也是「工作台」。
+- **浮窗半透明、悬停才显现**：「设备」页可设「未悬停时透明度」（默认 25%，5–100%）；鼠标移入或键盘聚焦时恢复不透明。也可切「极简 / 迷你」模式：极简只留 上滑 / 暂停 / 下滑 / 返回 / 主页 五个按钮，迷你就两个大按钮（上滑 / 下滑），不显示手机画面。
+- **快捷键可自定义**：「场景」页「快捷键（可自定义）」里点「改键」后直接按想设的键（方向键、字母、Ctrl+字母均可，Esc 取消），保存在浏览器 localStorage；可一键恢复默认。默认仍是 ↑/↓（PgUp/PgDn）、空格、Backspace、+/−、`、~、Esc。
+- **声音**：真实投屏请让手机保持静音/勿扰，不要把手机音频转发到电脑扬声器；音量按钮调到 0 或戴耳机。
+- **待机**：无事时按老板键即可，不必关页面；恢复时按同一个键。
+- 仅建议用于个人设备与合规的办公环境；若公司禁止安装未授权软件，请勿在办公电脑上运行。
+
+![老板键伪装界面](preview/stealth.png)
+
+## 操作与快捷键
+
+| 操作 | 效果 |
+| --- | --- |
+| 在手机画面上按住上下拖 | 松手切换上一条 / 下一条（拖过 14% 高度或快速轻扫） |
+| 滚轮 | 一次翻一条（420ms 节流） |
+| 单击画面 | 暂停 / 继续播放 |
+| 右键 | 返回上一级 |
+| 点右侧头像栏的 ♥ / 评论 / 分享 | 演示模式下的点赞、提示（真实模式下由嵌入的投屏页自己处理） |
+| `↑` / `↓` 或 PageUp / PageDown | 上一条 / 下一条 |
+| `Backspace` | 返回 |
+| `+` / `-` | 音量 +1 / −1 |
+| 空格 | 暂停 / 继续 |
+| `` ` `` / `~` / `Esc` | 老板键：切换「周报汇总.xlsx」伪装 |
+
+## 冒烟测试
+
+`tools/smoke.mjs` 会启动无头 Chrome / Edge，通过 DevTools 协议派发合成指针事件，自动验证：上滑切换、单击暂停 / 恢复、右键返回、音量 +、滚轮翻页、点赞、以及浮窗打开 → 收回全流程。
+
+```bash
+# 终端 1
+node server.mjs
+# 终端 2
+node tools/smoke.mjs
+# 找不到浏览器时：CHROME_PATH="C:/.../chrome.exe" node tools/smoke.mjs
+```
+
+无头环境同样可以真实打开 Document PiP 浮窗（测试里已验证 `pip-body` 样式类与面板回迁）；若换用不支持 PiP 的浏览器，脚本会打印 INFO 而不是报失败。
+
+## 目录结构
+
+```
+phonefloat/
+├─ server.mjs         # 零依赖 HTTP + 手写 WebSocket + ADB 桥接
+├─ package.json
+├─ README.md
+├─ tools/smoke.mjs    # 无头浏览器冒烟测试（核心交互 + 浮窗）
+├─ preview/           # 预览截图（main / float / stealth）
+└─ web/
+   ├─ index.html      # 控制台页面（手机面板、侧栏卡片）
+   ├─ style.css       # 深色界面 + 模拟抖音信息流 + 浮窗样式
+   └─ app.js          # 手势识别、音量、WebSocket、Document PiP 浮窗
+```
+
+## `/ws` 协议（方便接自己的后端）
+
+浏览器 → 服务：
+
+```json
+{ "type": "hello" }
+{ "type": "cmd", "action": "swipe", "dir": "up" }
+{ "type": "cmd", "action": "swipe", "dir": "down" }
+{ "type": "cmd", "action": "tap", "x": 0.5, "y": 0.6 }
+{ "type": "cmd", "action": "back" }
+{ "type": "cmd", "action": "home" }
+{ "type": "cmd", "action": "volume", "delta": 1 }
+{ "type": "cmd", "action": "setVolume", "value": 9 }
+```
+
+服务 → 浏览器：
+
+```json
+{ "type": "hello", "mode": "mock", "volume": 8, "maxVolume": 15, "device": "演示设备（Mock）", "hasDevice": false }
+{ "type": "state", "volume": 9, "maxVolume": 15 }
+{ "type": "ack", "action": "swipe", "ok": true, "detail": "" }
+```
+
+## 已知边界
+
+- **只在桌面 Chromium 类浏览器上有真正的置顶浮窗**（Document Picture-in-Picture）；Firefox 151+ 也支持；Safari 无。退路是 `?float=1` 独立小窗 + PowerToys「始终置顶」（Win+Ctrl+T）。
+- 本仓库只处理「输入注入」，不负责视频流；真实画面需要 ws-scrcpy 或后续自研的 WebRTC 推流。
+- ADB 模式依赖手机已授权，且系统可能限制后台/无障碍类操作；`adb` 不在 PATH 时可用 `ADB_PATH` 指定路径，找不到会回退演示模式。
+- 默认仅监听 `127.0.0.1`，没有登录鉴权。不要直接暴露到公网或办公局域网；ADB 等同于把手机控制权交给能访问这个端口的人。
+- 适配当前 Android 模拟层，不涉及 root；不同厂商系统（MIUI / ColorOS 等）对模拟输入的策略可能有差异。
+- 本仓库是演示 + 单机可用原型；若要「不依赖 Wi-Fi / USB / 蓝牙」，可保持 `web/` 前端不变，把传输层替换为自研 App + 蜂窝 WebRTC 中继（尚未包含在本仓库中）。

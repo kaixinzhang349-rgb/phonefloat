@@ -1,0 +1,13 @@
+# Normalize line endings for contributors on any OS
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.apk binary
+*.jar binary
+*.zip binary

@@ -1,0 +1,29 @@
+# runtime data — contains device token hashes and API token, never commit
+data/
+.env
+.env.*
+*.local
+*.miora
+
+# dependencies / build outputs
+node_modules/
+npm-debug.log*
+.toolchain/
+coverage/
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.tmp
+
+# android
+android/.gradle/
+android/local.properties
+android/**/build/
+android/.idea/
+*.iml
+*.apk
+*.aab
