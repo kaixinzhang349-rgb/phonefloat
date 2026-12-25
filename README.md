@@ -6,6 +6,34 @@
 
 **English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths, protocols and the U2 scene layer are tested with isolated automated suites (`npm run test:all`, 204 assertions in the isolated dev workspace); the Android client compiles with an isolated JDK 17 / AGP 8.5.2 / SDK 34 toolchain (`assembleDebug`) and passes pure-JVM unit tests (`DedupeCoreTest`, 11/11), but has **not** been installed on or device-tested against a real phone in this isolated workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
+## 新手一键链接配置与 AI 助手分享（v0.2.4）
+
+不需要手抄 IP 或研究端口参数，按下面三步就能把同事或新手的手机配好：
+
+1. **电脑端生成分享**：打开电脑工作台网页 →「设备」标签页 → 找到绿色边框的 **「一键分享给同事 / 新手（点链接就能配）」** 卡片：
+   - 「手机访问本服务的地址」下拉框会自动优先推荐电脑的 **Wi-Fi 局域网 IP（`192.168.x.x` 优先，避开 `127.0.0.1`、Hyper-V 虚拟网卡与 `169.254` 链路本地地址）**，也可手动切换或填公网 `publicUrl`。
+   - 配对方式跟随页面上方「二维码模式」：默认「传统 6 位码」分享限时 6 位码；切到「V2 安全配对」则分享一次性加密参数（链接参数放在 URL `#` 后面，**不会作为 HTTP 请求发给服务器，也不会进 Nginx/服务器访问日志**）。
+2. **任选一种方式发给同事**：
+   - **直接发链接**：点「复制手机一键配对链接」，把链接粘到微信/QQ 发给同事。同事手机用浏览器打开 `<服务器>/connect.html#...`，就是大字三步引导页：① 下载 APP → ② 点大按钮「打开 APP 自动填入并确认配对」（通过系统已内置的 `phonefloat://pair` deep link 唤起 APP，弹出确认框）→ ③ 开启「PhoneFloat 手机端」无障碍。若链接点不开，页面上也有「复制这段配对文字」和 6 位码大图、二维码兜底。
+   - **整段丢给 AI（豆包 / WorkBuddy 等）**：点「复制给豆包 / WorkBuddy 的配置文案」，整段发给同事或直接发给 AI。文案里包含新手三步、引导链接、`phonefloat://` 直达链接、**参数 JSON** 与给 AI 的操作建议（含 `/health` 只读连通性检查与禁止改公网明文的安全约束）。**文案绝不包含长期管理密码（`apiToken`）或长期设备令牌（`pfd_`）**，只有限时配对凭据。
+     - 对 **豆包** 等对话型 AI：它能读懂参数并告诉同事怎么点；同事直接点引导页链接通常更快（点两下即完成）。
+     - 对 **WorkBuddy** 等可执行命令的助手：它能解析 JSON 参数、调用 `/health` 检查服务在线并一步步引导用户在手机 APP 上完成确认配对。
+3. **APP 端一键粘贴识别**：新版 APP 首页最上方新增「新手推荐」输入区，支持两种操作：
+   - 点 **「从剪贴板粘贴并一键配对」**（只在用户主动点击这一下读取系统剪贴板，绝不后台偷读）；
+   - 或把文字粘贴进输入框后点 **「识别上方已粘贴的内容」**。
+   内置纯 Kotlin `ShareLinkPairParser` 可从混杂文字中自动跳过 APK 下载链接等非配对网址，提取 `phonefloat://pair` 链接、`connect.html#...` 链接或「服务器地址 / 配对码」分行文本，严格拒绝重复参数、非法编码与未知版本。**解析成功绝不自动连接，一律弹确认框由本人拍板**（私网 HTTP 额外显示明文风险警告；取消或失败不改动原有绑定）。
+
+### 局域网私网 HTTP 受控放开说明（用户 2026-12-25 明确批准的安全策略调整）
+
+- **调整前（v3 严格默认）**：APP 配对与直连只允许 HTTPS 或回环 `http://`（`127.0.0.1`/`localhost`），非回环 `http://192.168.x.x` 会被硬拒——这导致普通家庭/办公室 Wi-Fi（无 HTTPS 证书）新手扫码/点链接无法直接连上。
+- **调整后（仅 App 实际配对入口显式启用 `allowPrivateLanHttp=true`）**：
+  - 额外允许 **RFC1918 私网 IPv4 字面量** 的 `http://`：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`（仅 IP 数字字面量，**域名一律不享受 HTTP 例外**以防 DNS 重绑定；拒绝前导零 `010.x`、十六进制、十进制整数 IP 等变形写法）。
+  - **公网 IP 与任何公网域名的明文 `http://` 仍然硬拒**（`connectDirect` 与 `startPair` 双重门禁）。
+  - 纯函数 `BrokerPairPayloadParser.parse(query, now, releaseBuild)` 三参数默认入口仍保持 `allowPrivateLanHttp=false` 严格默认，单元测试中原严格拒绝断言原样保留。
+  - 私网明文配对必经**明文风险确认弹窗**（手动输入地址点「配对并连接」也会先弹确认框，不绕过确认）；V1 `/api/pair` 在局域网明文下会提示令牌在 Wi-Fi 内未加密，请仅在自家/可信办公 Wi-Fi 使用。
+- **让手机跨机能访问到电脑的注意点**：本服务管理面 `HOST` 默认绑定 `127.0.0.1`（仅本机可访问）。若服务只监听 `127.0.0.1`，分享卡片会橙色提醒：要让手机通过 Wi-Fi 访问 `http://192.168.x.x:端口`，需用局域网地址绑定启动（例如在 Windows PowerShell 中 `$env:HOST="192.168.10.6"; node server.mjs`，把 IP 换成你电脑实际的 `192.168.x.x`；不建议为图省事绑 `0.0.0.0` 暴露到所有网卡）。绑定到局域网后管理页有 `apiToken`、WS 一次性票据与 Origin 同源护栏保护，但**公网反代仍严禁放行 `/`、`/ws`、B1/B2**，公网只放设备必需的 `/api/pair`、`/device`（及按需 P1/P2/R1）。
+- **同一 Wi-Fi 免外网下载 APK（可选）**：把 APK 复制到程序 `web/` 目录并命名为 `phonefloat.apk`（静态服务器会返回 `application/octet-stream`），然后把分享卡片里「APK 下载地址」改成 `http://<电脑局域网IP>:<端口>/phonefloat.apk`，引导页的下载按钮就会直接从这台电脑下载 APK，无需访问 GitHub。注意跨签名覆盖安装限制见下节。
+
 ## GitHub 仓库、APP 检查更新与一键发版（v0.2.3+ / AP-6a）
 
 - **公开仓库**：<https://github.com/kaixinzhang349-rgb/phonefloat>（含完整分模块提交历史、`.github/workflows/ci.yml` 与 `.github/workflows/release-apk.yml`）。
@@ -17,15 +45,15 @@
 
 ### 如何发布一个新版本给所有 APP 用户更新
 
-1. 在 GitHub 仓库按 `git tag v0.2.3` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.3`）：
+1. 在 GitHub 仓库按 `git tag v0.2.4` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.4`）：
 
    ```bash
-   git tag v0.2.3
-   git push origin v0.2.3
+   git tag v0.2.4
+   git push origin v0.2.4
    ```
 
 2. `release-apk.yml` 会自动：对齐 CI 内构建的 `versionName` 为标签版本（并计算单调递增 `versionCode`，避免安装后误判仍在旧版）→ 跑全部 Android JVM 单元测试（测试不过不发版）→ 构建 APK → 创建 GitHub Release、上传 `phonefloat-<tag>.apk` 并自动生成更新日志。
-3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现 `v0.2.3`，查看更新日志并一键下载安装。
+3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现新版本（如 `v0.2.4`），查看更新日志并一键下载安装。
 4. 标签名带 `-` 后缀（如 `v0.3.0-beta.1`）时工作流会自动将其发布为 GitHub **prerelease**，默认关闭预发布的用户不会被打扰。
 5. **签名与覆盖安装说明**：当前自动工作流产物为 **debug 签名** APK（便于零密钥自动发版与内测）。若后续改为自有正式签名 APK，**更换签名证书的首次升级需要用户先卸载旧包再安装新包**（Android 不允许跨签名覆盖安装）；签名密钥请使用 GitHub 加密 Secrets 管理，不要提交进仓库。
 

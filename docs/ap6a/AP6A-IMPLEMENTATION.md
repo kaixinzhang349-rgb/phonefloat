@@ -74,6 +74,18 @@
 - **新方案**：`release-apk.yml` 在 runner 上、仅 CI 工作区内用 Python 将 `build.gradle.kts` 的 `versionName` 替换为 tag 版本并设 `versionCode = major*1_000_000 + minor*10_000 + patch`，再执行 `testDebugUnitTest` 与 `assembleDebug`（测试不过不发 Release）；tag 含 `-` 传 `--prerelease`；已存在同名 Release 时 `--clobber` 覆盖同名 APK 支持安全重跑。发布资产为 debug 签名 APK 并在 README 显著说明签名与跨签名覆盖安装限制。
 - **旧功能影响**：仓库源码 `build.gradle.kts` 与本地构建行为零变化。
 
+### B-6：用户批准的 RFC1918 私网 HTTP 受控例外与新手一键分享/粘贴模块（v0.2.4）
+- **原设计（v3 锁定边界）**：`BrokerPairPayloadParser.isAllowedPairServerUrl` 仅允许 HTTPS 或回环 HTTP；`MainActivity.startPair` 与 `PhoneConnectionService.connectDirect` 均硬拒非回环 `http://`；`BLOCKED-COMPAT` 记录非回环明文 HTTP 被拒。网页默认 QR 用 `location.origin`（常为用户打开的 `http://127.0.0.1`）。
+- **问题**：在家庭/办公室 Wi-Fi（无 HTTPS 证书）下，手机扫链接/点链接全部被非回环 HTTP 门禁拒绝，且二维码常默认携带 `127.0.0.1`（手机扫了连自己），新手根本无法直接用；而给同事或豆包/WorkBuddy「丢链接即配」缺少链接文本复制、网页引导和 APP 粘贴识别入口。
+- **新方案（经用户在 2026-12-25 结构化询问中明确选择「私网 IP 受控放开+弹窗确认」）**：
+  - 新增纯 Kotlin `LanSecurityPolicy.kt`：仅允许 RFC1918 三段 IPv4 **数字字面量**（`10/8`、`172.16/12`、`192.168/16`）的 `http://`，严格拒绝前导零/八进制/十六进制/十进制整数 IP、一切域名形式 `http://`、userinfo/query/fragment/端口 0；`BrokerPairPayloadParser` 保留原 3 参严格 `parse`（`allowPrivateLanHttp=false` 默认）并新增显式第 4 参重载；`MainActivity` 与 `PhoneConnectionService.connectDirect` 显式启用 `allowPrivateLanHttp=true`，公网 IP/域名 HTTP 仍硬拒。
+  - 所有私网明文配对（含手动输入点「配对并连接」）必须经过带「局域网明文风险提示」的确认弹窗；取消/失败不改旧 `pf` prefs；V2 信封加密本身保护 token 明文。
+  - 电脑端新增「一键分享给同事 / 新手」卡片：`publicState` 仅向已认证浏览器 WS 提供非回环 IPv4 候选与 `bindHost`（`192.168` 优先排序），含 secret 的链接与 AI 文案只存闭包 `shareState`（`clearBrokerSecret` 同步清空），绝不写 DOM `innerHTML`/属性/`title`。
+  - 新增静态引导页 `/connect.html` + `/connect.js`：参数优先从 `location.hash` 读取（不进 HTTP 请求与访问日志），监听 `hashchange` 实时刷新；内嵌 AI 可读纯文本参数块与 `/health` 检查说明；支持 APP 唤起大按钮、手动复制兜底、二维码与 APK 下载按钮。
+  - APP 新增 `ShareLinkPairParser.kt`（纯 Kotlin）与粘贴输入框/剪贴板按钮：只在用户点击时读剪贴板；能从混杂中文文案中准确切分 ASCII URL、跳过 APK 等非配对链接并识别分行标签文本；解析结果一律进确认弹窗。
+- **旧功能影响**：HTTPS、回环 HTTP、V2 严格三参解析、老二维码公式与 96 个基线 DOM ID 完全不变；`AndroidManifest.xml` 保持与基线逐字节一致（`phonefloat://pair` intent-filter 基线已有，0 权限新增）。仅 App 实际配对路径对 RFC1918 私网 HTTP 从「硬拒」变为「明文强提醒确认后允许」，公网明文不变仍硬拒。
+- **新增测试与结果**：JVM 新增 `LanSecurityPolicyTest`（8 项）与 `ShareLinkPairParserTest`（12 项），连同旧 65 项共 **85/85 PASS**；`android-wiring-static-test` 由 27 扩至 **31/31 PASS**（新增纯 Kotlin 零依赖、剪贴板仅点击读取/不直连接、私网范围字面量断言）；`broker-qr-ui-test` 由 17 扩至 **22/22 PASS**（新增智能地址、hash 参数不进 HTTP 前缀、引导页真实 Chrome 渲染与 AI 纯文本、过期/公网明文/回环三边界、V2 剪贴板含参而 DOM 零 secret）。开发过程中上述测试曾真实抓到中文句号紧贴 URL 粘连参数、剪贴板复制文案标签带括号说明、链接本地地址默认首选、同文档 hash 变化未刷新与 disabled class 未移除等问题，均已查明根因修复后全绿。
+
 ## 4. 持久化数据结构与位置
 
 | 文件 / 存储 | 内容 | 说明 |
