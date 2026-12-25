@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>工作台</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="scene.css">
 </head>
 <body>
   <div class="app">
@@ -29,10 +30,13 @@
         </span>
         <span class="badge" id="modeBadge">演示</span>
         <button class="btn-ghost adv-toggle" id="btnAdv" type="button" title="展开 / 收起高级面板">高级</button>
+        <button class="btn-ghost adv-toggle" id="btnSceneSwitchView" type="button" title="切换场景首页 / 经典工作台">场景首页</button>
       </div>
     </header>
 
-    <main class="layout">
+    <section id="sceneHomeRoot" class="scene-home-root" hidden aria-label="场景首页"></section>
+
+    <main class="layout" id="classicWorkspaceWrap">
       <!-- 简洁模式：只留最常用的控制 -->
       <section class="simple-view" id="simpleView" aria-label="简洁控制台">
         <div class="card simple-status-card">
@@ -389,5 +393,6 @@
   <script src="vendor/qrcode.js"></script>
   <script src="app.js"></script>
   <script src="office.js"></script>
+  <script src="scene.js"></script>
 </body>
 </html>

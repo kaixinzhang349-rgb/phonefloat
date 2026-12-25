@@ -18,6 +18,8 @@ import { createAdbBackend } from './adb-backend.mjs';
 import { createDeviceBackend } from './device-backend.mjs';
 import { createConnectionManager, isLoopbackAddress } from './connection-manager.mjs';
 import { createCommandManager } from './command-manager.mjs';
+import { createSceneProfileManager } from './scene-profile-manager.mjs';
+import { createActionEngine } from './action-engine.mjs';
 import { clamp } from './protocol-v1.mjs';
 import { makeClient, MAX_MESSAGE_BYTES_DEFAULT } from './ws-codec.mjs';
 
@@ -87,6 +89,20 @@ export function createSharedController(options = {}) {
     },
   });
 
+  const sceneProfileManager = createSceneProfileManager({
+    configStore,
+    audit: (kind, detail) => { void auditLog.log(kind, detail); },
+    getActiveDeviceId: () => connectionManager.activeDeviceId,
+  });
+
+  const actionEngine = createActionEngine({
+    executeV1: (action, payload, source, timeoutMs, targetDeviceId) => executeAction(action, payload, source, timeoutMs, targetDeviceId),
+    executeMacroSequence: (macroId) => executeMacroSequence(macroId),
+    getMacros: () => configStore.data.macros || [],
+    getSceneById: (sceneId) => sceneProfileManager.getSceneById(sceneId),
+    audit: (kind, detail) => { void auditLog.log(kind, detail); },
+  });
+
   /* ---------------------------- 广播与日志 ---------------------------- */
 
   function broadcastToBrowsers(obj) {
@@ -140,8 +156,8 @@ export function createSharedController(options = {}) {
 
   /* ---------------------------- 统一动作入口 ---------------------------- */
 
-  async function executeAction(rawAction, payload = {}, source = 'internal', timeoutMs) {
-    const r = await commandManager.execute({ rawAction, payload, source, timeoutMs });
+  async function executeAction(rawAction, payload = {}, source = 'internal', timeoutMs, targetDeviceId) {
+    const r = await commandManager.execute({ rawAction, payload, source, targetDeviceId, timeoutMs });
     // 音量状态按真实结果更新并广播（修复乐观更新失败不回滚 R-2）
     if (r.cmd && (r.cmd.action === 'setVolume' || r.cmd.action === 'volume')) {
       if (r.routeKind === 'device' && r.targetDeviceId && r.ok) {
@@ -225,12 +241,21 @@ export function createSharedController(options = {}) {
   async function runMacroById(id, client) {
     const config = configStore.data;
     const macro = config.macros.find((x) => x.id === id);
-    if (!macro) { if (client) client.sendJson({ type: 'event', level: 'error', text: '宏不存在' }); return; }
-    if (macroRun.running) { logEvent('已有宏正在运行，请稍候', 'error'); return; }
+    if (!macro) {
+      if (client) client.sendJson({ type: 'event', level: 'error', text: '宏不存在' });
+      return { ok: false, notFound: true, detail: '宏不存在', okSteps: 0, failedSteps: 0, totalSteps: 0, simulated: false };
+    }
+    if (macroRun.running) {
+      logEvent('已有宏正在运行，请稍候', 'error');
+      return { ok: false, busy: true, detail: '已有宏正在运行，请稍候', okSteps: 0, failedSteps: 0, totalSteps: macro.steps.length, simulated: false };
+    }
     if (auto.running) stopAuto('宏开始', true);
     macroRun = { running: true, id: macro.id, name: macro.name, index: 0, total: macro.steps.length };
     broadcastRoutine();
     logEvent(`运行宏：${macro.name}（${macro.steps.length} 步）`);
+    let okSteps = 0;
+    let failedSteps = 0;
+    let allSimulated = true;
     for (let i = 0; i < macro.steps.length; i++) {
       macroRun.index = i;
       broadcastRoutine();
@@ -238,12 +263,31 @@ export function createSharedController(options = {}) {
       const payload = { ...st };
       delete payload.waitMs;
       const r = await executeAction(st.action, payload, 'macro');
-      if (!r.ok) logEvent(`宏「${macro.name}」第 ${i + 1} 步失败：${r.detail || '未知原因'}`, 'error');
+      if (!r.ok) {
+        failedSteps += 1;
+        logEvent(`宏「${macro.name}」第 ${i + 1} 步失败：${r.detail || '未知原因'}`, 'error');
+      } else {
+        okSteps += 1;
+      }
+      if (!r.simulated) allSimulated = false;
       if (st.waitMs > 0) await sleep(st.waitMs);
     }
     macroRun = { running: false, id: null, name: '', index: 0, total: 0 };
     broadcastRoutine();
+    // 保留原有「宏完成」事件文案与宏状态复位行为（兼容旧 UI 与测试），详细成败通过返回值如实汇总
     logEvent(`宏完成：${macro.name}`);
+    const ok = failedSteps === 0;
+    const detail = ok
+      ? `动作序列「${macro.name}」执行完成（${okSteps}/${macro.steps.length} 步成功）${allSimulated ? '（演示模式模拟结果）' : ''}`
+      : `动作序列「${macro.name}」${okSteps} 步成功、${failedSteps} 步失败（未自动重试）`;
+    return { ok, detail, name: macro.name, okSteps, failedSteps, totalSteps: macro.steps.length, simulated: allSimulated };
+  }
+
+  async function executeMacroSequence(macroId) {
+    const macro = (configStore.data.macros || []).find((x) => x.id === macroId);
+    if (!macro) return { ok: false, notFound: true, detail: '指定的动作序列（宏）不存在，未执行' };
+    if (macroRun.running) return { ok: false, busy: true, detail: '已有动作序列正在运行，请稍候（未重复执行）' };
+    return runMacroById(macroId, null);
   }
 
   function rotatePairCode() {
@@ -275,6 +319,56 @@ export function createSharedController(options = {}) {
     return false;
   }
 
+  /* ---------------------------- 场景与统一 Action Engine 消息 ---------------------------- */
+
+  function buildSceneStatePayload() {
+    return { type: 'sceneState', ...sceneProfileManager.getPublicState(), actions: actionEngine.listCatalog() };
+  }
+
+  function broadcastSceneState() {
+    broadcastToBrowsers(buildSceneStatePayload());
+  }
+
+  function buildActionReply(clientCommandId, r) {
+    const reply = {
+      type: 'actionResult',
+      ok: Boolean(r.ok),
+      action: r.action,
+      detail: r.detail || '',
+      executionStatus: r.executionStatus || (r.ok ? 'EXECUTED' : 'FAILED'),
+      implemented: r.implemented !== false,
+      sceneId: r.sceneId || null,
+      source: r.source || 'scene',
+      timestamp: Date.now(),
+    };
+    if (clientCommandId) reply.clientCommandId = clientCommandId;
+    if (r.commandId) reply.commandId = r.commandId;
+    if (r.errorCode) { reply.errorCode = r.errorCode; reply.status = r.status || r.errorCode; }
+    if (r.unsupported) reply.unsupported = true;
+    if (r.simulated) reply.simulated = true;
+    if (r.routeKind) reply.routeKind = r.routeKind;
+    if (r.targetDeviceId !== undefined && r.targetDeviceId !== null) reply.targetDeviceId = r.targetDeviceId;
+    if (r.v1Action) reply.v1Action = r.v1Action;
+    if (r.macroId) reply.macroId = r.macroId;
+    if (r.sequenceStats) reply.sequenceStats = r.sequenceStats;
+    return reply;
+  }
+
+  async function runUnifiedAction(input, { source = 'scene', client = null } = {}) {
+    const clientCommandId = input.clientCommandId ? String(input.clientCommandId).slice(0, 80) : null;
+    const r = await actionEngine.execute({
+      action: input.action,
+      params: input.params && typeof input.params === 'object' && !Array.isArray(input.params) ? input.params : {},
+      sceneId: input.sceneId ? String(input.sceneId) : null,
+      macroId: input.macroId,
+      clientCommandId,
+      source: typeof input.source === 'string' && input.source ? input.source.slice(0, 24) : source,
+      timeoutMs: input.timeoutMs,
+      targetDeviceId: input.targetDeviceId ? String(input.targetDeviceId) : undefined,
+    });
+    return buildActionReply(clientCommandId, r);
+  }
+
   /* ---------------------------- 浏览器 WS 消息 ---------------------------- */
 
   async function handleBrowserMessage(client, msg) {
@@ -283,6 +377,7 @@ export function createSharedController(options = {}) {
       case 'hello':
         if (adbBackend.state.enabled && !adbBackend.state.ok) adbBackend.refreshAdb();
         client.sendJson({ type: 'hello', ...publicState() });
+        client.sendJson(buildSceneStatePayload());
         return;
       case 'cmd': {
         const action = String(msg.action || '');
@@ -304,6 +399,8 @@ export function createSharedController(options = {}) {
         if (!connectionManager.selectDevice(id)) { logEvent('选择设备失败：设备不在线', 'error'); return; }
         stopAuto('切换设备', true);
         broadcastState();
+        const restoredScene = sceneProfileManager.restoreForDevice(id);
+        if (restoredScene) broadcastSceneState();
         logEvent(`已切换设备：${(deviceRegistry.findById(id) || {}).name || id}`);
         return;
       }
@@ -427,6 +524,48 @@ export function createSharedController(options = {}) {
         return;
       }
       case 'runMacro': await runMacroById(String(msg.id || ''), client); return;
+
+      /* ----- U2 场景配置与统一 Action Engine（全部为新增消息类型，不影响旧分支） ----- */
+      case 'sceneGet': {
+        client.sendJson(buildSceneStatePayload());
+        return;
+      }
+      case 'sceneSwitch': {
+        const r = await sceneProfileManager.switchScene(msg.sceneId);
+        if (r.ok) { broadcastSceneState(); }
+        client.sendJson({ type: 'sceneAck', op: 'switch', reqId: msg.reqId, ok: Boolean(r.ok), sceneId: r.sceneId || msg.sceneId, errorCode: r.errorCode, detail: r.detail || '' });
+        return;
+      }
+      case 'sceneSave': {
+        const r = await sceneProfileManager.saveProfile(msg.profile || msg);
+        if (r.ok) { broadcastSceneState(); }
+        client.sendJson({ type: 'sceneAck', op: 'save', reqId: msg.reqId, ok: Boolean(r.ok), sceneId: r.sceneId || (msg.profile && msg.profile.sceneId), errorCode: r.errorCode, detail: r.detail || '' });
+        return;
+      }
+      case 'sceneReset': {
+        const r = await sceneProfileManager.resetBuiltin(msg.sceneId);
+        if (r.ok) { broadcastSceneState(); }
+        client.sendJson({ type: 'sceneAck', op: 'reset', reqId: msg.reqId, ok: Boolean(r.ok), sceneId: r.sceneId || msg.sceneId, errorCode: r.errorCode, detail: r.detail || '' });
+        return;
+      }
+      case 'sceneDelete': {
+        const r = await sceneProfileManager.deleteCustom(msg.sceneId);
+        if (r.ok) { broadcastSceneState(); }
+        client.sendJson({ type: 'sceneAck', op: 'delete', reqId: msg.reqId, ok: Boolean(r.ok), sceneId: r.sceneId || msg.sceneId, errorCode: r.errorCode, detail: r.detail || '' });
+        return;
+      }
+      case 'sceneSettings': {
+        const r = await sceneProfileManager.updateSettings(msg.settings || msg);
+        if (r.ok) { broadcastSceneState(); }
+        client.sendJson({ type: 'sceneAck', op: 'settings', reqId: msg.reqId, ok: Boolean(r.ok), errorCode: r.errorCode, detail: r.detail || '' });
+        return;
+      }
+      case 'action': {
+        const reply = await runUnifiedAction(msg, { source: 'ws-scene', client });
+        broadcastToBrowsers({ ...reply, type: 'actionStatus' });
+        client.sendJson(reply);
+        return;
+      }
       default:
         if (msg.type === 'ping') client.sendJson({ type: 'pong' });
     }
@@ -746,6 +885,40 @@ export function createSharedController(options = {}) {
           return;
         }
 
+        if (pathname === '/api/scenes' && req.method === 'GET') {
+          json(res, 200, { ok: true, ...sceneProfileManager.getPublicState(), actions: actionEngine.listCatalog() });
+          return;
+        }
+
+        if (pathname === '/api/scenes/switch' && req.method === 'POST') {
+          const r = await sceneProfileManager.switchScene(body.sceneId);
+          if (r.ok) broadcastSceneState();
+          json(res, r.ok ? 200 : (r.errorCode === 'SCENE_NOT_FOUND' ? 404 : 400), r.ok ? { ok: true, sceneId: r.sceneId, ...r.state } : r);
+          return;
+        }
+
+        if (pathname === '/api/scenes/save' && req.method === 'POST') {
+          const r = await sceneProfileManager.saveProfile(body.profile || body);
+          if (r.ok) broadcastSceneState();
+          json(res, r.ok ? 200 : 400, r.ok ? { ok: true, sceneId: r.sceneId, profile: r.profile, state: r.state } : r);
+          return;
+        }
+
+        if (pathname === '/api/scenes/reset' && req.method === 'POST') {
+          const r = await sceneProfileManager.resetBuiltin(body.sceneId);
+          if (r.ok) broadcastSceneState();
+          json(res, r.ok ? 200 : 400, r.ok ? { ok: true, sceneId: r.sceneId, profile: r.profile, state: r.state } : r);
+          return;
+        }
+
+        if (pathname === '/api/action' && req.method === 'POST') {
+          const reply = await runUnifiedAction(body, { source: 'http-scene' });
+          broadcastToBrowsers({ ...reply, type: 'actionStatus' });
+          const { type: _t, ...httpBody } = reply;
+          json(res, 200, { ok: httpBody.ok, ...httpBody });
+          return;
+        }
+
         if (pathname === '/api/token/rotate' && req.method === 'POST') {
           const next = await rotateApiToken('HTTP API');
           json(res, 200, { ok: true, apiToken: next });
@@ -984,6 +1157,8 @@ export function createSharedController(options = {}) {
     deviceRegistry,
     connectionManager,
     commandManager,
+    sceneProfileManager,
+    actionEngine,
   };
 }
 

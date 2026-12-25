@@ -4,7 +4,7 @@
 
 > 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议）。
 
-**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths and protocols are tested (23 + 17 + 18 checks); the Android client is **source only** and has not been compiled or device-tested by the maintainers yet. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths, protocols and the U2 scene layer are tested with isolated automated suites (`npm run test:all`, 204 assertions in the isolated dev workspace); the Android client compiles with an isolated JDK 17 / AGP 8.5.2 / SDK 34 toolchain (`assembleDebug`) and passes pure-JVM unit tests (`DedupeCoreTest`, 11/11), but has **not** been installed on or device-tested against a real phone in this isolated workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
 ## 和其他项目的关系（不是什么“新发明”，是一套取舍）
 
@@ -47,7 +47,7 @@ cd phonefloat
 node server.mjs          # http://127.0.0.1:5173
 ```
 
-1. 打开 <http://127.0.0.1:5173>：默认是**简洁模式**——状态 + 三个大按钮（上滑 / 暂停 / 下滑）+ 返回 / 主页 / 静音 / 浮窗 + 音量条 + 配对码。右上角「**高级**」展开完整面板：左列手机画面，「设备 / 自动化 / 接入 / 场景」四个页签在右列；也可以直接 `?tab=automation` 等参数直达。
+1. 打开 <http://127.0.0.1:5173>：默认进入 **U2 场景新首页**（听歌 / 短视频 / 播客 / 自定义四张场景卡 + 扫码配对区）；点击「经典工作台」或右上角视图切换按钮可随时切回原来的经典控制台（简洁三按钮 + 「高级」完整面板），切换过程不重载页面、不断开 `/ws`。兼容直达参数：`?view=classic`、`?tab=automation`、`?tab=devices`、`?advanced=1`、`#tab-*` 会自动进入经典视图；`?view=scene` 强制进入场景首页。
 2. 不接手机也能点：拖拽上/下滑、滚轮、右键返回、单击暂停、音量条、老板键、浮窗都走演示后端（mock）。
 3. **手机扫码配对**：手机 App 点「扫码配对（扫电脑上的二维码）」，扫简洁页 / 设备页的二维码即可自动读入地址+配对码并配对（二维码内容 `phonefloat://pair?server=…&code=…`；系统扫码器扫到也能打开 App）。或者手动填：
 4. 想模拟一台「只联网的手机」：复制「设备」页的配对码（或启动日志里的配对码），另开终端：
@@ -129,7 +129,8 @@ docker compose logs -f phonefloat
 - 宏：最多 20 步、每步 `waitMs 0..10000`；`saveMacro {macro, run}` / `runMacro {id}` / `duplicateMacro {id}` / `moveMacro {id, dir: up|down}` / `deleteMacro {id}`；内置宏不可删（但可复制副本后再改/删）；运行中 `routine.macro` 广播进度。数据持久化在 `data/config.json`（可用 `DATA_DIR` 改）。
 - 浏览器 `/ws`：`hello` → `hello/state`；`cmd` → `ack`；`selectDevice`、`renameDevice`、`forgetDevice`、`newPairCode`、`rotateApiToken`、`setPublicUrl`、`runAuto`、`stopAuto`、`saveMacro`、`runMacro`、`duplicateMacro`、`moveMacro`、`deleteMacro`；服务端主动推 `state/pair/macros/routine/event`。
 - 设备 `/device?token=`：`welcome/ping/cmd` ←→ `hello/pong/volume/ack`；错误 token 返回 401；45 秒无消息断开；同设备重复连接顶掉旧连接。
-- HTTP（除 `/api/pair`、`/health` 外都要 `x-api-token`）：`POST /api/pair {code,name,model,platform}` → `{deviceId,token}`；`POST /api/command` → `{ok,action,detail}`；`GET /api/status`（含宏摘要）；`GET /api/macros`；`POST /api/macros/run {id}`；`POST /api/auto {action:'start'|'stop', intervalSec, jitterPct, likeEvery}`；`POST /api/token/rotate`（返回新 token，旧的立即失效）；`GET /health`（无敏感字段）。
+- HTTP（除 `/api/pair`、`/health` 外都要 `x-api-token`）：`POST /api/pair {code,name,model,platform}` → `{deviceId,token}`；`POST /api/command` → `{ok,action,detail}`（原 V1 动作接口保持不变）；**U2 新增**：`POST /api/action {action,params,sceneId,macroId}`（统一 Action Engine，返回 `executionStatus` 7 态与 `errorCode`）、`GET /api/scenes`、`POST /api/scenes/switch {sceneId}`、`POST /api/scenes/save {profile}`、`POST /api/scenes/reset {sceneId}`；`GET /api/status`（含宏摘要）；`GET /api/macros`；`POST /api/macros/run {id}`；`POST /api/auto {action:'start'|'stop', intervalSec, jitterPct, likeEvery}`；`POST /api/token/rotate`（返回新 token，旧的立即失效）；`GET /health`（无敏感字段）。
+- **U2 场景动作真实边界（不虚报完成）**：场景按钮、场景页面内快捷键与面板内滚轮都走 `ActionEngine` → 底层 `CommandManager`。已实现动作：`SWIPE_UP`/`SWIPE_DOWN`、`SHORT_VIDEO_TOGGLE_PLAY`（短视频专用安全点按 `(50%,45%)`，**不是**媒体会话）、`NAV_BACK`、`NAV_HOME`、`VOLUME_UP`/`VOLUME_DOWN`、`VOLUME_MUTE`（设为 0 音量）、`TAP`、`EXECUTE_SHORTCUT`（执行已保存快捷宏并如实汇总成败步数）。**尚未实现**动作（`MEDIA_PLAY_PAUSE`、`MEDIA_PREVIOUS`、`MEDIA_NEXT`、`MEDIA_SEEK_*` 等）在引擎层直接返回 `executionStatus:'FAILED'` + `errorCode:'UNSUPPORTED'`，**不向手机发送任何指令、不降级点屏**。场景快捷键与滚轮映射默认全部关闭，快捷键严禁裸键、冲突不覆盖，滚轮仅在场景面板内生效（向下滚映射下一条 `SWIPE_UP`）。无障碍配置保持 `canRetrieveWindowContent="false"`。
 - 审计日志：事件、HTTP 指令、配对、token 轮换等都会追加一行 JSON 到 `<DATA_DIR>/audit.jsonl`（不含 token / 设备凭据）。
 - 隐私边界：设备端只存 token；服务端只存 token 的 SHA-256；服务端会把 API token、配对码通过本机 `/ws` 发给**本机控制的浏览器**——不要把 `/ws` 暴露公网。
 
@@ -147,7 +148,12 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 | `node tools/device-test.mjs` | 自隔离服务（`PORT=0` + 临时 `DATA_DIR`）+ 模拟手机 WS：mock→device 切换、401/403 鉴权、配对轮换、D-04 不抢占与显式双向选择、指令/ack、音量、宏、自动浏览（含点赞策略）、宏复制/排序、HTTP API 扩展、锁定目标离线 `OFFLINE`、持久化哈希、旧 token 重连恢复、token 轮换、审计日志 | **35/35 PASS**（隔离实测，原 33 项保留并按 D-04 更新 2 处冲突断言） |
 | `node tools/smoke.mjs` | **自起隔离服务**（无需先开 5173；拒绝无确认连接 5173）：无头 Chrome CDP v1 交互 + 老板键 + Document PiP（条件项） | **18/18 PASS**（PiP 4 条件项无头实测通过） |
 | `node tools/ui-v2-test.mjs` | 自隔离服务（`PORT=0`）+ 无头 Chrome（`--remote-debugging-port=0` 私有 profile）+ 模拟手机：设备列表/当前、快捷指令、静音、自动浏览计数、宏构建器、日志、零控制台报错 | **17/17 PASS** |
-| `node tools/b-guard-test.mjs` | B 安全护栏与 V2/D-04/D-07 专项：`/ws` ticket/Origin、一次性 ticket、64KB 帧上限/掩码/RSV/分片、畸形 URI 容错、ACK 来源校验、顶号 pending 归属、非幂等超时 UNKNOWN 不重发、配置写失败 500 回滚、设备面白名单与 fail-closed、测试脚本 5173 拦截 | **以当次运行输出为准（全隔离）** |
+| `node tools/b-guard-test.mjs` | B 安全护栏与 V2/D-04/D-07 专项：`/ws` ticket/Origin、一次性 ticket、64KB 帧上限/掩码/RSV/分片、畸形 URI 容错、ACK 来源校验、顶号 pending 归属、非幂等超时 UNKNOWN 不重发、配置写失败 500 回滚、设备面白名单与 fail-closed、测试脚本 5173 拦截 | **40/40 PASS** |
+| `node tools/scene-unit-test.mjs` | U2 纯模块单元测试：11 必备字段、快捷键别名与禁裸键/冲突、CRUD、per-device 记忆、6 类损坏隔离与 `.bak` 恢复、写盘失败回滚、未实现动作 0 次触达底层、Manifest 与隐私红线 | **57/57 PASS** |
+| `node tools/scene-integration-test.mjs` | U2 真实隔离 server + V1/V2 模拟手机集成：真实下发与 ACK、媒体动作 0 指令、切场景不断 `/device`、锁定离线 OFFLINE 不串机、设备口 403、同 `DATA_DIR` 重启恢复 | **18/18 PASS** |
+| `node tools/scene-ui-test.mjs` | U2 无头 Chrome UI 端到端：默认场景首页、96 个旧 DOM ID 零丢失、同一 WebSocket 引用、真实回执与 UNSUPPORTED 零下发、裸键拦截、面板内滚轮、经典工作台兼容、刷新恢复 | **19/19 PASS** |
+
+`npm run test:all` 顺序运行以上全部 7 个脚本 + `smoke.mjs`，合计 **204 项断言**（全隔离环境实测两轮均 204/204 通过，详见 `docs/u2/U2-SCENE-TEST-REPORT.md`）。
 
 - **已验证**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、自定义宏、HTTP API、Web 界面 + 浮窗 + 老板键、无头浏览器端到端。
 - **未验证**：真实 Android 手机安装与无障碍手势（debug APK 已在本机用 Gradle 8.9 + JDK 17 + SDK 34 编译成功，2026-12-24，`app-debug.apk` 1.37 MB，未真机验证）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路；真实网络下延迟。

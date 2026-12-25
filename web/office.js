@@ -497,7 +497,14 @@
     try { saved = localStorage.getItem('phonefloat.ui.advanced') === '1'; } catch (e) { saved = false; }
     const forceAdv = Boolean(qs.get('tab')) || qs.get('advanced') === '1' || location.hash.indexOf('#tab-') === 0;
     setAdvanced(forceAdv || saved, false);
-    if (btnAdv) btnAdv.addEventListener('click', () => { btnAdv.blur(); setAdvanced(!document.body.classList.contains('adv-on'), true); });
+    if (btnAdv) btnAdv.addEventListener('click', () => {
+      if (window.PFScene && typeof window.PFScene.isSceneViewActive === 'function' && window.PFScene.isSceneViewActive()) {
+        window.PFScene.showClassic(true);
+        return;
+      }
+      btnAdv.blur();
+      setAdvanced(!document.body.classList.contains('adv-on'), true);
+    });
   })();
 
   function renderSimple() {

@@ -200,6 +200,9 @@
     try {
       if (window.PF && typeof window.PF.onServer === 'function') window.PF.onServer(msg);
     } catch (e) { /* 扩展钩子不影响主流程 */ }
+    try {
+      window.dispatchEvent(new CustomEvent('pf:message', { detail: msg }));
+    } catch (e) { /* 多订阅者事件分发不影响主流程 */ }
 
     if (msg.type === 'hello') {
       if (typeof msg.volume === 'number') {
@@ -994,6 +997,9 @@
       return;
     }
 
+    // 场景首页激活时禁用经典工作台的裸键快捷键（Space/方向键/Backspace/` 等），场景快捷键由 scene.js 独立处理
+    if (window.PFScene && typeof window.PFScene.isSceneViewActive === 'function' && window.PFScene.isSceneViewActive()) return;
+
     const target = e.target;
     const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button' || (target && (target.isContentEditable || tag === 'a'))) return;
@@ -1053,6 +1059,8 @@
     sendSwipe,
     swipeStep,
     toggleFloat,
+    getSocket() { return socket; },
+    isSocketOpen() { return Boolean(socket && socket.readyState === 1); },
     onServer: null,
   };
 

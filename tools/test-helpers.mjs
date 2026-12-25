@@ -89,8 +89,9 @@ export function makeWs(url) {
   };
 }
 
-export async function startIsolatedServer({ pairCode = '', extraEnv = {}, wantAdb = false } = {}) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-iso-'));
+export async function startIsolatedServer({ pairCode = '', extraEnv = {}, wantAdb = false, dataDir: externalDataDir = '' } = {}) {
+  const ownsDataDir = !externalDataDir;
+  const dataDir = externalDataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'pf-iso-'));
   const env = {
     ...process.env,
     NODE_ENV: 'test',
@@ -133,7 +134,7 @@ export async function startIsolatedServer({ pairCode = '', extraEnv = {}, wantAd
         while (!exited && Date.now() - t1 < 1500) await sleep(40);
       }
     }
-    cleanupDir();
+    if (ownsDataDir) cleanupDir();
   };
 
   // 等待 PF_READY
