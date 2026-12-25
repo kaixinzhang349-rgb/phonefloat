@@ -41,7 +41,7 @@
 
 **新增文件（18 个源码/测试文件）**：
 
-- `src/`（14 个模块文件，全部零 npm 依赖）：
+- `src/`（13 个模块文件：任务书建议的 12 个模块名 + `ws-codec.mjs`，全部零 npm 依赖）：
   - `ws-codec.mjs`（256 行）：64KB 帧/重组上限（读完头即拒）、`offset` 游标消费、mask/RSV/FIN/opcode/控制帧校验、分片重组、协议层 pong 更新 `lastSeen`、`socket.writableLength > 1MB` 慢消费断开、关闭回调幂等。
   - `config-store.mjs`（99 行）：`config.json` 串行 Promise 队列原子写（唯一临时文件名）、写前 `.bak` 备份、主文件损坏读 `.bak` 恢复、`save()` 返回明确 boolean。
   - `device-registry.mjs`（85 行）：本地 `config.devices` 唯一权威库（D-01），id 碰撞查重，token 仅存 sha256。
