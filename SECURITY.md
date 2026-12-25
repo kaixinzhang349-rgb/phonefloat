@@ -82,9 +82,12 @@ minimal and **not multi-tenant**.
        cleartext (the latter still requires a valid device token; V1 exposes the pairing code/token on the LAN, V2 uses an
        ECDH envelope for token delivery but cleartext HTTP still permits active on-path MITM on an untrusted Wi-Fi).
      - **CI debug APK signature**: `release-apk.yml` signs with a public, repository-pinned debug keystore
-       (`android/ci/debug.keystore`, standard public debug passwords) so CI releases from `v0.2.5` onward overwrite-install
-       each other. Because the key is public, it provides version-to-version consistency only, not publisher authenticity;
-       `v0.2.3`/`v0.2.4` used per-runner random keys and require one-time uninstall before installing `v0.2.5+`.
+       (`android/ci/debug.keystore`, standard public debug passwords) so CI releases from `v0.2.6` onward overwrite-install
+       each other (verified on a real GitHub Actions runner for `v0.2.6`, signer cert SHA-256
+       `44f9348125495f684e0ce2c6ca20dea96e9eb55a118f271aab67e6681744178c`; release workflow covers all AGP prefs
+       candidates including `XDG_CONFIG_HOME/.android`). Because the key is public, it provides version-to-version
+       consistency only, not publisher authenticity. `v0.2.3`, `v0.2.4` and `v0.2.5` each used per-runner random
+       keys and all require one-time uninstall before installing `v0.2.6+`.
 6. **Phone app**: Android's AccessibilityService is powerful by design. This app only
    implements a fixed allowlist of actions (swipe, tap, back, home, volume) with
    `canRetrieveWindowContent=false`; it does not take screenshots or upload personal data.

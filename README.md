@@ -4,7 +4,7 @@
 
 > 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议） · **[给电脑 AI 一键部署：复制话术/丢链接（豆包工作、WorkBuddy）](docs/AI-SETUP-PROMPT.md)**
 
-**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**14 Node test scripts, 504 assertions, 0 FAIL**, including real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.5` onward share one certificate and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**14 Node test scripts, 504 assertions, 0 FAIL**, including real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
 ## 新手一键链接配置与 AI 助手分享（v0.2.4）
 
@@ -66,19 +66,19 @@
 
 ### 如何发布一个新版本给所有 APP 用户更新
 
-1. 在 GitHub 仓库按 `git tag v0.2.5` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.5`）：
+1. 在 GitHub 仓库按 `git tag v0.2.6` 推送标签（或在 GitHub Actions 页手动运行 **release-apk** 并输入 `v0.2.6`）：
 
    ```bash
-   git tag v0.2.5
-   git push origin v0.2.5
+   git tag v0.2.6
+   git push origin v0.2.6
    ```
 
-2. `release-apk.yml` 会自动：把仓库内公开的固定测试 keystore（[`android/ci/debug.keystore`](android/ci/README.md)）复制覆盖到各默认/已配置的 `debug.keystore` 路径（**不修改** `ANDROID_USER_HOME`/`ANDROID_SDK_HOME` 环境变量值，避免 AGP 路径冲突异常）→ 对齐 CI 内构建的 `versionName` 为标签版本（并计算单调递增 `versionCode`，避免安装后误判仍在旧版）→ 跑全部 Android JVM 单元测试（测试不过不发版）→ 构建 APK → 创建 GitHub Release、上传 `phonefloat-<tag>.apk` 并自动生成更新日志。
-3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现新版本（如 `v0.2.5`），查看更新日志并一键下载安装。
+2. `release-apk.yml` 会自动：把仓库内公开的固定测试 keystore（[`android/ci/debug.keystore`](android/ci/README.md)）复制覆盖到 AGP `computeAndroidFolder` 的全部候选位置（含 GitHub Linux runner 预设的 **`XDG_CONFIG_HOME/.android`**、`ANDROID_USER_HOME`、`ANDROID_PREFS_ROOT`/`ANDROID_SDK_HOME`/`TEST_TMPDIR`/`HOME` 及 Java `user.home` 对应 `.android` 目录；**不修改**这些环境变量本身的值，避免 AGP 路径冲突异常）→ 对齐 CI 内构建的 `versionName` 为标签版本（并计算单调递增 `versionCode`，避免安装后误判仍在旧版）→ 跑全部 Android JVM 单元测试（测试不过不发版）→ 构建 APK → 创建 GitHub Release、上传 `phonefloat-<tag>.apk` 并自动生成更新日志。
+3. 用户手机上的 APP 下次启动（或手动点「检查更新」）即会发现新版本（如 `v0.2.6`），查看更新日志并一键下载安装。
 4. 标签名带 `-` 后缀（如 `v0.3.0-beta.1`）时工作流会自动将其发布为 GitHub **prerelease**，默认关闭预发布的用户不会被打扰。
 5. **签名与覆盖安装说明（2026-12-25 重要修复）**：此前 `release-apk.yml` 直接用 runner 默认 `~/.android/debug.keystore`，实测 `v0.2.3`（证书 SHA-256 `5d1ddb6b…`）与 `v0.2.4`（`a2b96db4…`）签名证书**不同**（每次 runner 随机生成），导致 APP 下载新包后无法覆盖安装、只能卸载重装。现已改为固定使用仓库内公开的 CI 测试 keystore，并用两次独立随机 runner keystore 实验验证固定后产物证书完全一致：
-   - **自 `v0.2.5` 起的 CI 发版之间证书固定，可直接覆盖升级**（Android 允许同证书 `versionCode` 递增覆盖安装）。
-   - **`v0.2.3`/`v0.2.4` 升到 `v0.2.5+` 仍需一次性卸载旧包再安装**（那两次临时私钥已随 runner 销毁，无法找回；卸载会清掉配对与无障碍授权，重装后需重配）。
+   - **首个实测证书固定的 CI 版本是 `v0.2.6`**：已在真实 GitHub Actions 全新 runner 上构建并下载 Release APK 实测签名证书 SHA-256 = `44f9348125495f684e0ce2c6ca20dea96e9eb55a118f271aab67e6681744178c`（正是固定 keystore 的证书），`versionName=0.2.6` / `versionCode=20006`。**自 `v0.2.6` 起的 CI 发版之间证书固定，可直接覆盖升级**。
+   - **`v0.2.3`、`v0.2.4`、`v0.2.5` 都是历史随机签名过渡包**（证书分别为 `5d1ddb6b…`、`a2b96db4…`、`6a8f0f32…`，互不相同）。其中 `v0.2.5` 是首次放 keystore 的过渡尝试——因 GitHub Linux runner 预设 `XDG_CONFIG_HOME=/home/runner/.config` 而 AGP 的 `getPrefsLocation()` 优先取 `XDG_CONFIG_HOME/.android`（优先于 `~/.android`），导致首次仅复制到 `~/.android` 未生效；已在本地模拟 `XDG_CONFIG_HOME` 复现根因并修正为覆盖全部候选目录。**从 `v0.2.3`/`v0.2.4`/`v0.2.5` 任意一个升到 `v0.2.6+` 仍需一次性卸载旧包再安装**（历史临时私钥已随 runner 销毁无法找回；卸载会清配对与无障碍授权，重装后需重配）。
    - 该公开 debug keystore 使用 Android 公开口令（`android`/`androiddebugkey`），任何人都能签出同证书包，**仅供自托管内测版本保持一致性，不是生产身份防伪签名**。若后续改用自有正式签名 APK，首次切换同样需要卸载重装；正式密钥请用 GitHub Secrets 管理，绝不提交进仓库。
 
 ### 新版安全配对（AP-6a）环境开关与公网放行白名单
@@ -303,7 +303,7 @@ phonefloat/
 - 手机端无障碍/保活是最大变数：侧载受限设置、厂商杀后台、锁屏、无障碍被系统关都会让 `ack` 变 false 或设备离线；手机端会带原因，控制台日志会显示「失败：…」。
 - 公网部署必须按上面 Nginx 只放 `/api/pair` 与 `/device`；直接映射 5173 等于把无鉴权的控制台/API 放公网。frp 的 `proxyBindAddr` 要设 `127.0.0.1`，VPS 防火墙不要放行 7010。
 - 配对码 6 位 + 失败限速（8 次/分钟）+ 10 分钟过期，仍属轻量防暴力，不是企业级认证；高安全场景换长随机码或前置 VPN/组网。
-- Android 编译状态（2026-12-25 维护轮更新）：本仓库源码已在隔离 JDK 17 + Gradle 8.9 + SDK 34 工具链下多次执行 `clean assembleDebug testDebugUnitTest` 成功（85/85 JVM 单测通过），GitHub Actions `android-tests` 与 `release-apk.yml` 亦编译通过；`AndroidManifest.xml` 与 `android/app/build.gradle.kts` 保持与基线 `0bd01cf` 逐字节一致。**但仍从未在任何真实手机上安装验证**，装机前务必核对签名证书（CI `v0.2.3`/`v0.2.4` 证书互不相同；CI `v0.2.5+` 使用仓库固定公开 debug 证书；本地直接 `assembleDebug` 默认用本机 `~/.android/debug.keystore`，与 CI 证书不同，跨来源覆盖需先卸载或先对齐 keystore）。
+- Android 编译状态（2026-12-25 维护轮更新）：本仓库源码已在隔离 JDK 17 + Gradle 8.9 + SDK 34 工具链下多次执行 `clean assembleDebug testDebugUnitTest` 成功（85/85 JVM 单测通过），GitHub Actions `android-tests` 与 `release-apk.yml` 亦编译通过；`AndroidManifest.xml` 与 `android/app/build.gradle.kts` 保持与基线 `0bd01cf` 逐字节一致。**但仍从未在任何真实手机上安装验证**，装机前务必核对签名证书（CI `v0.2.3`/`v0.2.4`/`v0.2.5` 证书互不相同；CI `v0.2.6+` 使用已云端实测的固定公开 debug 证书 `44f93481…`；本地直接 `assembleDebug` 默认用本机 `~/.android/debug.keystore`，与 CI 证书不同，跨来源覆盖需先卸载或先对齐 keystore）。
 - 后端仍是单进程内存态（在线设备、pending、自动浏览/宏运行态）；重启服务后设备会重连、token/宏/设置仍在。
 
 ## 开源发布清单 / Roadmap

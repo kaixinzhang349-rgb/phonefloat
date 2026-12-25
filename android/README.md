@@ -27,7 +27,7 @@
 
 本工程已在隔离 **JDK 17 + Gradle 8.9 + Android SDK 34** 工具链下多次执行 `clean assembleDebug testDebugUnitTest` 通过（**85/85 项纯 JVM 单元测试 PASS**，不依赖真机），并已纳入 GitHub Actions：
 - `.github/workflows/ci.yml` 的 `android-tests` job：每次 push / PR 自动执行 `assembleDebug testDebugUnitTest`；
-- `.github/workflows/release-apk.yml`：推送 `v*` 标签（如 `v0.2.5`）自动改写 CI 构建的 `versionName`/`versionCode`（源码 `build.gradle.kts` 不改）→ 跑 JVM 单测 → 构建并发布 Release APK `phonefloat-<tag>.apk`。
+- `.github/workflows/release-apk.yml`：推送 `v*` 标签（如 `v0.2.6`）自动改写 CI 构建的 `versionName`/`versionCode`（源码 `build.gradle.kts` 不改）→ 跑 JVM 单测 → 构建并发布 Release APK `phonefloat-<tag>.apk`。
 
 本地手动构建（需 JDK 17、Android SDK 34 与已安装 Gradle 8.9）：
 
@@ -40,8 +40,8 @@ gradle --no-daemon assembleDebug testDebugUnitTest
 
 ### 签名与覆盖安装（必读，避免「安装失败 / 签名冲突」）
 
-- **官方 CI Release APK（自 `v0.2.5` 起）**：统一用仓库公开的固定测试 keystore（`android/ci/debug.keystore`，详见 [ci/README.md](ci/README.md)）签名，不同版本之间证书一致，**可以直接覆盖升级**（APP 内「GitHub 版本更新」下载安装即走这条链路）。
-- **`v0.2.3` 与 `v0.2.4` 旧 CI 包**：当时使用各 runner 随机生成的临时 debug 密钥（实测两版证书 SHA-256 不同），与 `v0.2.5+` 或其他版本互相不能覆盖安装——从这两个旧版升级需**先卸载旧 APP 再安装新包**（卸载会清除本机配对并关闭无障碍授权）。
+- **官方 CI Release APK（自 `v0.2.6` 起）**：统一用仓库公开的固定测试 keystore（`android/ci/debug.keystore`，详见 [ci/README.md](ci/README.md)）签名，证书固定为 `44f93481…`（已在 `v0.2.6` 真实 CI 构建产物上用 `apksigner` 实测确认），不同版本之间证书一致，**可以直接覆盖升级**（APP 内「GitHub 版本更新」下载安装即走这条链路）。
+- **`v0.2.3`、`v0.2.4`、`v0.2.5` 历史过渡 CI 包**：三版均使用各 runner 随机生成的临时 debug 密钥（实测三版证书 SHA-256 分别为 `5d1ddb6b…`、`a2b96db4…`、`6a8f0f32…`，互不相同），与 `v0.2.6+` 或其他版本互相不能覆盖安装——从这三个旧版中的任意一个升级需**先卸载旧 APP 再安装新包**（卸载会清除本机配对并关闭无障碍授权）。
 - **本地直接 `gradle assembleDebug`**：默认使用你电脑 `~/.android/debug.keystore`，它与 CI 的固定测试证书**不同**。若希望本地自编译包与 CI 包互相覆盖安装，请用独立的 `ANDROID_USER_HOME` 指向单独测试目录（避免覆盖你个人的真实 `~/.android/debug.keystore`），并把 `android/ci/debug.keystore` 复制为该目录下的 `debug.keystore` 后再构建。切勿把他人的私有发布密钥提交进仓库。
 
 ## 手机上的启用步骤
