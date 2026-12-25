@@ -1,0 +1,304 @@
+{
+  "sourceZip": "D:\\app\\2026-12-25-10-01-03 (external zip path: D:/Downloads/PhoneFloat-v0.2.5-export.zip)",
+  "sourceZipSha256": "c6610bcd35c27af36a277d922b008c6996231d785798627206a6d706113535ce",
+  "baselineGitCommit": "dcf578dc612d31a3272ab959077448a3243a662e",
+  "originalFileCount": 49,
+  "repoFileCount": 47,
+  "note": "Keys are original ZIP entry paths. Entries starting with phonefloat/ map to repo root by stripping phonefloat/ prefix. Two package-level files outside phonefloat/ are hashed in manifest only (APK is not tracked in git).",
+  "files": {
+    "PhoneFloat-0.2.2-debug.apk": {
+      "sha256": "eea02ed09a35a345ca1dccf44536663174385280b3310c74b65ad91233cbb9f9",
+      "size": 1663809,
+      "inGitRepo": false,
+      "repoPath": null
+    },
+    "PhoneFloat-v0.2.5-导出说明.md": {
+      "sha256": "7ec68337e26a9f1fb4860ea3954104ba95de85cf556c36826794aa641ce82b89",
+      "size": 2949,
+      "inGitRepo": false,
+      "repoPath": null
+    },
+    "phonefloat/.dockerignore": {
+      "sha256": "852374f2b7735a2e5649720971a52596da52d54f15b2238538125962da4cde6d",
+      "size": 133,
+      "inGitRepo": true,
+      "repoPath": ".dockerignore"
+    },
+    "phonefloat/.gitattributes": {
+      "sha256": "5eac310e61b5412de486b913497d867ddf3afa0b1225cee09ba5e2a718a439b6",
+      "size": 207,
+      "inGitRepo": true,
+      "repoPath": ".gitattributes"
+    },
+    "phonefloat/.github/workflows/ci.yml": {
+      "sha256": "12fba706decedc1dcef45942f63d0f91492323bf8fa004b76beb8812cb6cd6f3",
+      "size": 1238,
+      "inGitRepo": true,
+      "repoPath": ".github/workflows/ci.yml"
+    },
+    "phonefloat/.gitignore": {
+      "sha256": "847a9d1de2d01a55f006239510180540232dd1411e7d98d04a07aab24eb4abf3",
+      "size": 360,
+      "inGitRepo": true,
+      "repoPath": ".gitignore"
+    },
+    "phonefloat/CHANGELOG.md": {
+      "sha256": "b327f967c278303a624acd1c6778a13c7122428839f909a7f7a332aeb133761a",
+      "size": 10474,
+      "inGitRepo": true,
+      "repoPath": "CHANGELOG.md"
+    },
+    "phonefloat/CONTRIBUTING.md": {
+      "sha256": "438ca96c1c26965a2bcfc8e94278b1918a6a4026045c1602c0638dca3926ffac",
+      "size": 4298,
+      "inGitRepo": true,
+      "repoPath": "CONTRIBUTING.md"
+    },
+    "phonefloat/Dockerfile": {
+      "sha256": "559e4f470ddf97a08814171f3b6ab41af3e8d156f8a6c20d5d610e87c74aa76f",
+      "size": 592,
+      "inGitRepo": true,
+      "repoPath": "Dockerfile"
+    },
+    "phonefloat/LICENSE": {
+      "sha256": "d38af60fbb5dffaeb17fe85989c970d68b04d0c1a1bbc2fa9f056322903f835c",
+      "size": 1080,
+      "inGitRepo": true,
+      "repoPath": "LICENSE"
+    },
+    "phonefloat/README.md": {
+      "sha256": "b46cedbbceb0c866373bfd121cb125943e4797a4a0229ffee58a1a779f0db002",
+      "size": 33541,
+      "inGitRepo": true,
+      "repoPath": "README.md"
+    },
+    "phonefloat/SECURITY.md": {
+      "sha256": "67a6935b2f3a9bec3f8ed022bbbfe31d448ff44cc5f1cebc3dd35e5489b87be2",
+      "size": 4942,
+      "inGitRepo": true,
+      "repoPath": "SECURITY.md"
+    },
+    "phonefloat/THIRD_PARTY_NOTICES.md": {
+      "sha256": "1b6a1801608682e56c41c513797dbc923b085144ab54fa706408888ac100e7e6",
+      "size": 1166,
+      "inGitRepo": true,
+      "repoPath": "THIRD_PARTY_NOTICES.md"
+    },
+    "phonefloat/android/.gitignore": {
+      "sha256": "cc3001f8fee7145952e88a9ef6ffa8d5ca799055ddc28907f2941c6cb382fe70",
+      "size": 155,
+      "inGitRepo": true,
+      "repoPath": "android/.gitignore"
+    },
+    "phonefloat/android/README.md": {
+      "sha256": "06ded58fcec4e5dec2937c926022a1d00499ddc09d747c663cb591313373be0e",
+      "size": 5439,
+      "inGitRepo": true,
+      "repoPath": "android/README.md"
+    },
+    "phonefloat/android/app/build.gradle.kts": {
+      "sha256": "e49e610bd04fab8b4b086a9fb4626e71a0e7f73d545d747556b10f6c1dc625d5",
+      "size": 729,
+      "inGitRepo": true,
+      "repoPath": "android/app/build.gradle.kts"
+    },
+    "phonefloat/android/app/src/main/AndroidManifest.xml": {
+      "sha256": "af1193c3dee4f4a75cec8f8633d7846f0c30f102107920a251a6885656849cb5",
+      "size": 2626,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/AndroidManifest.xml"
+    },
+    "phonefloat/android/app/src/main/java/com/phonefloat/remote/ControlAccessibilityService.kt": {
+      "sha256": "4a15064a505ccd82b44ad85b6352a403e8133965ecf6c28d6cdbfcc527c4df57",
+      "size": 3282,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/java/com/phonefloat/remote/ControlAccessibilityService.kt"
+    },
+    "phonefloat/android/app/src/main/java/com/phonefloat/remote/MainActivity.kt": {
+      "sha256": "47812cfaebe3fc00a1ed7d2b80ad5853971f7658439f676547e4cc2e70d0fafd",
+      "size": 11663,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/java/com/phonefloat/remote/MainActivity.kt"
+    },
+    "phonefloat/android/app/src/main/java/com/phonefloat/remote/PhoneConnectionService.kt": {
+      "sha256": "eac7b57e79bad6cfad192981fbc53729bae925203072ea49c86fcd38df9f9c6f",
+      "size": 9371,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/java/com/phonefloat/remote/PhoneConnectionService.kt"
+    },
+    "phonefloat/android/app/src/main/java/com/phonefloat/remote/ScanActivity.kt": {
+      "sha256": "71e653f5e89051c68c446cca53e4e8ae8c370a54bfc941f6868b1d0dd5857bbf",
+      "size": 8881,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/java/com/phonefloat/remote/ScanActivity.kt"
+    },
+    "phonefloat/android/app/src/main/res/drawable/ic_launcher.xml": {
+      "sha256": "2805210cadd02cf1024ae19d0d9735546cd7d405b073567edec506ff4bbaaaa4",
+      "size": 646,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/res/drawable/ic_launcher.xml"
+    },
+    "phonefloat/android/app/src/main/res/values/strings.xml": {
+      "sha256": "8fa433d8dacbb3021ad186456744a61caee5cf6fb41182c073529a5c4e544e97",
+      "size": 308,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/res/values/strings.xml"
+    },
+    "phonefloat/android/app/src/main/res/values/styles.xml": {
+      "sha256": "82a2df56314d025144883f65110ff978170b4e37c4dedc3821e923eba6c8bd9e",
+      "size": 346,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/res/values/styles.xml"
+    },
+    "phonefloat/android/app/src/main/res/xml/accessibility_service_config.xml": {
+      "sha256": "d9de3e6a0dccd2cf88bb9f77c3c7385115fa5199f3d993746dd537880e881468",
+      "size": 489,
+      "inGitRepo": true,
+      "repoPath": "android/app/src/main/res/xml/accessibility_service_config.xml"
+    },
+    "phonefloat/android/build.gradle.kts": {
+      "sha256": "48f7c9d13c50fa379dce0a2b7c028bcffe60d428eada35b12cfb8af28b31c962",
+      "size": 142,
+      "inGitRepo": true,
+      "repoPath": "android/build.gradle.kts"
+    },
+    "phonefloat/android/gradle.properties": {
+      "sha256": "5ceef801a8ea223de78914d88afcd78b9e52e1821d00c6a769e32dec5d9d3f1e",
+      "size": 137,
+      "inGitRepo": true,
+      "repoPath": "android/gradle.properties"
+    },
+    "phonefloat/android/settings.gradle.kts": {
+      "sha256": "5a33ea9e799b5bce5fb38dc28fc70a240aacc62c9eb2038a682b3a37de249849",
+      "size": 334,
+      "inGitRepo": true,
+      "repoPath": "android/settings.gradle.kts"
+    },
+    "phonefloat/deploy/frpc.toml": {
+      "sha256": "9bbad8774a2c5f8b292731366ac57d0fcffb9bfc0ebec8f1b38e3b19c458b781",
+      "size": 313,
+      "inGitRepo": true,
+      "repoPath": "deploy/frpc.toml"
+    },
+    "phonefloat/deploy/frps.toml": {
+      "sha256": "d95aa057855ddd278676fc6cd9a146577dae1326c384be8f1e128e95c8f258ee",
+      "size": 479,
+      "inGitRepo": true,
+      "repoPath": "deploy/frps.toml"
+    },
+    "phonefloat/deploy/nginx-phonefloat.conf": {
+      "sha256": "99ef188c766abecabd4711f9bf38651435a9742f164ebe86b3cc450cf7908e15",
+      "size": 1430,
+      "inGitRepo": true,
+      "repoPath": "deploy/nginx-phonefloat.conf"
+    },
+    "phonefloat/docker-compose.yml": {
+      "sha256": "219a386900fbb91757ef96f704348825ceab770956d9cea9bc07a2e2dbb09b13",
+      "size": 309,
+      "inGitRepo": true,
+      "repoPath": "docker-compose.yml"
+    },
+    "phonefloat/docs/功能矩阵.md": {
+      "sha256": "341e00cc22d6a15b19009d9e340690f66307068095eddca324893b6bff5ae36d",
+      "size": 9672,
+      "inGitRepo": true,
+      "repoPath": "docs/功能矩阵.md"
+    },
+    "phonefloat/docs/方案梳理.md": {
+      "sha256": "5a674afef38998bd03e1ebc917327445070b329f26795f084f3d9228240f32a6",
+      "size": 49443,
+      "inGitRepo": true,
+      "repoPath": "docs/方案梳理.md"
+    },
+    "phonefloat/package.json": {
+      "sha256": "85a4fb3ca1b4cda50971cb8452b65fb3c39b3411c804e3befcbfaecbeb324b5b",
+      "size": 658,
+      "inGitRepo": true,
+      "repoPath": "package.json"
+    },
+    "phonefloat/preview/automation.png": {
+      "sha256": "0265d26e55d4acb109e920c4b63e8568901068fdfd2698070633cba6ee95b25e",
+      "size": 420148,
+      "inGitRepo": true,
+      "repoPath": "preview/automation.png"
+    },
+    "phonefloat/preview/float.png": {
+      "sha256": "aa0edf9f1f99f53d9aa261e7fb0d98cee9423ad604434cb0aa5b8fcf6007139d",
+      "size": 260788,
+      "inGitRepo": true,
+      "repoPath": "preview/float.png"
+    },
+    "phonefloat/preview/main.png": {
+      "sha256": "3c244f9cbc9a934cc1d7f0e36d0517a4d84561abc03dd8df6739c09a222ceb03",
+      "size": 428551,
+      "inGitRepo": true,
+      "repoPath": "preview/main.png"
+    },
+    "phonefloat/preview/stealth.png": {
+      "sha256": "b727ee2ab39b9b7d15302cb362836a194925b76b874b2a0296b6938b13e8b2f9",
+      "size": 84307,
+      "inGitRepo": true,
+      "repoPath": "preview/stealth.png"
+    },
+    "phonefloat/server.mjs": {
+      "sha256": "f7c6b4a045819c0da86179d02e17341e84cd67f9e872f7912b542e112dd3590d",
+      "size": 36937,
+      "inGitRepo": true,
+      "repoPath": "server.mjs"
+    },
+    "phonefloat/tools/device-test.mjs": {
+      "sha256": "fdc0a426296269575d4f1ce0da592838e939bea2885bff26e5b160554e313d05",
+      "size": 17978,
+      "inGitRepo": true,
+      "repoPath": "tools/device-test.mjs"
+    },
+    "phonefloat/tools/sim-phone.mjs": {
+      "sha256": "2c41f39e924c270c61669d0944ce8f9b2522ff6268b1ea041dffdb9aa3c450b9",
+      "size": 4070,
+      "inGitRepo": true,
+      "repoPath": "tools/sim-phone.mjs"
+    },
+    "phonefloat/tools/smoke.mjs": {
+      "sha256": "e1361a04a9bcfcb5704849025c1d326326623ed793d6d7763ceac2fc719c0ad7",
+      "size": 10812,
+      "inGitRepo": true,
+      "repoPath": "tools/smoke.mjs"
+    },
+    "phonefloat/tools/ui-v2-test.mjs": {
+      "sha256": "4e1d7fcea2343b1c2ec14a92752933783f83203ce6be41603630617982023f28",
+      "size": 11547,
+      "inGitRepo": true,
+      "repoPath": "tools/ui-v2-test.mjs"
+    },
+    "phonefloat/web/app.js": {
+      "sha256": "a21b76e0505e78e8f059622f9c5aa418cacd6ab1f9ceb3f955c5dc44592053d1",
+      "size": 35897,
+      "inGitRepo": true,
+      "repoPath": "web/app.js"
+    },
+    "phonefloat/web/index.html": {
+      "sha256": "b39c36aa7784da686f24da1f9f49c111d4ecf861d1229ade80a62546a4714dff",
+      "size": 23323,
+      "inGitRepo": true,
+      "repoPath": "web/index.html"
+    },
+    "phonefloat/web/office.js": {
+      "sha256": "a40608668f0d1c0f1e9c1af9e604be037952866b4ac3ac893f4e97e883a57ade",
+      "size": 24658,
+      "inGitRepo": true,
+      "repoPath": "web/office.js"
+    },
+    "phonefloat/web/style.css": {
+      "sha256": "c24d0e6d4bb97c5d68cff70b42d0e757b2846c1db31ed2af18c184bea658174c",
+      "size": 34902,
+      "inGitRepo": true,
+      "repoPath": "web/style.css"
+    },
+    "phonefloat/web/vendor/qrcode.js": {
+      "sha256": "18ae399f81182bc9de916e9c77b195df20cc58d6f2d55a62b085a299f1bf1780",
+      "size": 56694,
+      "inGitRepo": true,
+      "repoPath": "web/vendor/qrcode.js"
+    }
+  }
+}
