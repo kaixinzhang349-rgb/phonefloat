@@ -1,200 +1,225 @@
-# U4a 配对 Broker 与 U4b VPS Relay 统一接口契约（隔离本地阶段）
+# U4a 配对 Broker 与 U4b Relay 统一接口契约（AP-6a v3 正式接线现行版）
 
-- 批准依据：《下一批隔离开发审批指令（AP-5a～AP-5d）》§二、§三、§六。
-- 范围：**仅隔离仓库本地协议骨架与本地回环测试**。Relay 强制只绑 `127.0.0.1` 且端口为 `0`（OS 随机分配）或由调用方显式传入 `0`；不部署 VPS、不改 Nginx/TLS/域名/FRP、不读正式 Token/私钥/生产配置、不碰真机。
-- 职责边界（§六「模块边界，避免双方修改同一文件造成覆盖」）：
-  - U4a 负责：`src/pairing-broker.mjs`（配对会话状态机、凭证签发、Relay 接入票据 `relayTicket` 签发与核销）及 `tools/pairing-broker-test.mjs`。
-  - U4b 负责：`relay/relay-server.mjs`（仅 `relay/` 内使用锁定 `ws`）、`src/relay-client.mjs`（本地 Node 零依赖出站隧道客户端与虚拟设备桥）及 `tools/relay-test.mjs`。
-  - 共享接线（最后统一做，单独在集成测试中覆盖）：`src/shared-controller.mjs` 仅增加虚拟设备桥方法（`attachVirtualDevice` / `handleVirtualDeviceMessage` / `detachVirtualDevice`）与 `hello` 存储 `mediaSessionAuthorized`；**U4a 模块不 import Relay 代码、不修改 `src/` 其它文件；U4b 模块不 import Broker 代码**，两者通过**显式依赖注入回调（凭证验证器）**解耦。
-  - U3 负责：`android/` 内媒体会话类与 `PhoneConnectionService.kt`、本地 `action-catalog.mjs` / `action-engine.mjs` / `protocol-v1.mjs`、Android 构建测试；在 U4a/U4b 提交完成后进行，不改 `pairing-broker.mjs` / `relay-server.mjs` / `relay-client.mjs`。
+- **现行权威口径**：AP-6a v3（`PhoneFloat-AP6a-Wiring-Proposal-v3.md` 与 `PhoneFloat-AP6a-Review-Closure-v3.md`）及已批准实施的 AP-6a 代码。本文自阶段 5 收尾的 `docs` commit 起取代 AP-5 基线（`0bd01cf`）中的旧版契约；与 AP-5 基线相比发生实质变化的地方均以本文为准，未改动部分继续沿用 AP-5 行为。
+- **默认全关原则**：`brokerHttpEnabled`（`PAIR_BROKER_HTTP`）与 `relayEnabled`（`RELAY_ENABLED`）默认均为 `false`。关闭时：B1/B2/P1/P2/R1 共 5 个新 HTTP 端点不注册，匿名请求仍走原通用 `/api/` 返回 401、带正确 `x-api-token` 返回 404；`server.mjs` 默认 banner 与 `PF_READY` 2 键格式与基线逐字一致。
+- **安全红线**：本地与测试 Relay 仍硬限制 `host==='127.0.0.1'`、`port===0`（传 `0.0.0.0` 或非 0 端口抛错拒启动）；绝不修改生产 VPS/Nginx/TLS/域名/FRP；设备身份权威仍为本地 `configStore`/`deviceRegistry`（D-01 不变）。
 
 ---
 
-## 1. 统一标识与字段字典
+## 1. 标识、精确长度与生命周期
 
-| 标识 | 格式示例 | 生命周期 | 产生方 | 是否持久化 / 是否入二维码 |
-|---|---|---|---|---|
-| `pairingId` | `pp_<32位hex>`（128-bit 随机） | 单次配对会话，TTL（默认 120s，测试可配） | Pairing Broker | 仅服务端内存状态 + 墓碑；不含长期 token |
-| `secret`（短时配对密钥） | base64url(24B)（192-bit） | 同 `pairingId` TTL；配对成功即清除 | Pairing Broker | **明文只返回给创建配对的一方；Broker 只存 SHA-256 哈希**；绝不落盘、绝不写日志 |
-| `deviceNonce`（设备端随机数） | 调用方传入 ≥16 字符随机串 | 单次配对会话内绑定一台手机 | 手机端（测试中由模拟手机生成） | 内存会话记录用于防跨设备抢绑 |
-| `deviceId` | `d_<hex>`（与现有 `deviceRegistry` 一致） | 设备生命周期 | 本地 `deviceRegistry.addDevice` | 存本地 `config.json`（设备权威 D-01）；Relay 仅内存映射 |
-| `deviceToken`（长期设备凭证） | `pfd_<hex>` | 长期，直到解绑/撤销 | Pairing Broker 或现有 `/api/pair` | **明文仅在配对成功当次响应返回给发起手机；本地只存 `sha256`**；**严禁入二维码、严禁出现在 `pairing` 请求/状态查询/错误响应** |
-| `relayTicket`（Relay 短时接入票据） | `rt_<32hex>` | 默认 5 分钟，**单次认证成功即核销** | Pairing Broker（或测试预置） | Broker 内存存哈希；绑定固定 `{ role, deviceId?, controllerId }` 身份 |
-| `relaySessionId` | UUID | 单次 WebSocket 隧道连接 | Relay 认证成功时生成 | 仅内存，不用于持久身份 |
-| `commandId` | UUID（`crypto.randomUUID()`） | 单条指令 | 现有 `command-manager` | 内存 pending；非幂等不重发 |
+| 标识 | 精确格式与长度 | 生命周期与存储 | 是否入二维码 / 网络下发 |
+|---|---|---|---|
+| `pairingId` | `'pp_' + 32 hex` = **35 字符（35B）**，正则 `^pp_[0-9a-f]{32}$` | 会话内存键，终态入墓碑（≤512）；不落盘 | 入 V2 URI（非机密标识，可写审计日志） |
+| `secret` | 24B base64url 无填充 = **32 字符（32B）**，正则 `^[A-Za-z0-9_-]{32}$` | 服务端只存 `secretHash = sha256(secret)`；消费/转墓碑即清 `s.secretHash=''`（墓碑仅在 30s 重取窗口内暂存哈希 `claimSecretHash`） | 只由 B1 返回管理端、拼进 V2 URI 供扫码；手机端经 P1/P2 请求体发送（回环或 HTTPS），绝不入日志/WS |
+| `deviceNonce` | 手机 `SecureRandom` 32B base64url 无填充 = **43 字符**；合法域 `^[A-Za-z0-9_-]{16,128}$`（16–128B） | 服务端原样存储，**绝不 `.trim()`**，与发送字符串完全一致的 UTF-8 字节参与 HKDF salt 与 GCM AAD | **不入二维码**；手机本地生成后经 begin/confirm 请求体发送 |
+| `deviceToken` | `'pfd_' + 48 hex` = **52 字符** | 本地 `config.json` 只存 SHA-256 `tokenHash`；手机写入 `SharedPreferences("pf")` 原 4 键之一 `token` | **绝不入二维码**；V2 模式只通过 ECDH 加密信封下发；`plain-https` 单测模式或旧 6 位码 `/api/pair` 走回环/HTTPS 明文 |
+| `relayTicket` | `'rt_' + 32 hex` = **35 字符（35B）** | Broker 内存存 `sha256(ticket)`、`role`、`deviceId?`、`controllerId`、`expiresAt`、`used`；默认 TTL 5 分钟，**单次认证成功即 `used=true`** | R1 6 键响应下发一次性 `relayTicket`；V2 confirm 信封响应**不下发** `relayTicket` |
+| `controllerId` | 正式 `'ctl_' + 32 hex` = **36 字符（36B）**，正则 `^ctl_[0-9a-f]{32}$`（`'local'` 仅非正式隔离单测） | `settings.controllerId` 持久化到 `config.json`；新功能开启时启动强制落盘，落盘失败 fail-closed 拒绝 `start()` | R1 6 键与 confirm 8 键均返回；手机 `relay_auth` 声明此字段 |
+| HKDF `info` | `'phonefloat-broker-token-envelope-v1'` = **35 字节 UTF-8** | 常量，完整 UTF-8 编码，绝不截断 | 固定参数 |
+| `tokenEnvelope` | 7 键 `{ v:1, alg:'ECDH-P256-HKDF-SHA256-A256GCM', ephPubKey, iv, ciphertext, tag, expiresAt }` | `ephPubKey` 65B 未压缩点 base64url（87 字符）；`iv` 12B（16 字符）；`tag` 16B（22 字符）；`ciphertext` 52B（70 字符） | P2 confirm 下发（8 键响应内嵌）；30s 窗口内重取返回同密文 |
+
+**V2 URI 固定格式与长度恒等式**：
+`phonefloat://pair?v=2&server=<encServer>&pairingId=<35字符>&secret=<32字符>&exp=<13位毫秒>`。
+- `encServer = encodeURIComponent(server)`，要求 `encServer.length <= 200` 且解码后 `server.length <= 200`。
+- 纯 ASCII 固定部分恰好 **133 字节** → **整条 URI UTF-8 字节数 === 133 + encServer.length 且 <= 333 字节**。
+- **不混放 `code`、不放任何 `token`/`relayTicket`/`relayUrl`/`deviceNonce`**；`deviceNonce` 只能由手机本地生成。
 
 ---
 
-## 2. Pairing（配对）数据结构与接口契约（`src/pairing-broker.mjs`）
+## 2. Pairing Broker（`src/pairing-broker.mjs`）现行契约
 
-### 2.1 会话状态机
+### 2.1 导出与工厂选项
+- 导出 `createPairingBroker(options)`、`sealTokenEnvelope(...)`、`TOKEN_ENVELOPE_ALG`（`'ECDH-P256-HKDF-SHA256-A256GCM'`）。
+- 关键 options：`configStore`、`deviceRegistry`、`audit`、`defaultControllerId`（模块默认 `'local'`，正式 `shared-controller` 注入持久 `ctl_` 36 字符）、`strictControllerBinding`（正式接线 `true`：强制 `defaultControllerId` 匹配 `^ctl_[0-9a-f]{32}$` 且 `createPairing` 不得传不同 `controllerId`）、`tokenDeliveryMode`（默认 `'ecdh-envelope'`；`'plain-https'` **仅限显式声明的旧单测/兼容测试使用**）、`maxActiveSessions=256`、`maxTickets=2048`、`maxTombstones=512`、`isDeviceAllowed`（可选函数，正式接线注入 `isDeviceActive`；**仅作用于 `role==='device'`**，绝不影响 `role==='controller'` 票据）。
+- 返回方法列表：`createPairing`、`beginPairingOnDevice`、`confirmPairingOnDevice`、`issueDeviceTicket`、`issueControllerTicket`、`revokeDeviceTickets`、`verifyRelayTicket`、`inspectPairing`、`sweep`、`stats`。
+- `cleanText` 保留 32–126 可打印字符（含空格与连字符 `-`）并剥离控制符，再 `.slice(0, max)`。
+
+### 2.2 会话状态机与原子单次消费
 ```text
-CREATED ──beginPairingOnDevice──> AWAITING_DEVICE_CONFIRM
-AWAITING_DEVICE_CONFIRM ──confirmPairingOnDevice(approved=true)──> CONSUMED（签发 token + relayTicket）
-AWAITING_DEVICE_CONFIRM ──confirmPairingOnDevice(approved=false)──> REJECTED（作废，不签发）
-CREATED / AWAITING_DEVICE_CONFIRM ──TTL 到期──> EXPIRED（sweep 清理）
-任意未消费状态 ──secret 连续错误达上限（默认 5 次）──> LOCKED（作废，不签发）
+CREATED ──begin(合法 secret+nonce+clientPubKey)──> AWAITING_DEVICE_CONFIRM
+AWAITING_DEVICE_CONFIRM ──confirm(approved=true)──> CONSUMED（先同步占墓碑，再落盘，再封装/返回）
+AWAITING_DEVICE_CONFIRM ──confirm(approved=false)──> REJECTED（墓碑，HTTP P2 映射 200 ok:false 3 键 USER_REJECTED）
+未消费会话 ──TTL 到期──> EXPIRED（懒过期即时移墓碑）
+任意未消费会话 ──begin/confirm 共享 failCount 达 maxSecretFails(默认 5)──> LOCKED（墓碑）
 ```
-- 墓碑记录（`CONSUMED`/`REJECTED`/`EXPIRED`/`LOCKED`）只保留 `{ pairingId, state, deviceId?, closedAt }`（**不含 secretHash、不含 token、不含 deviceNonce**），容量上限默认 512 条，超出淘汰最旧；因此 `pairingId` 过期或消费后再次使用都能明确返回 `PAIRING_ALREADY_CONSUMED` 或 `PAIRING_EXPIRED` 而不是静默重开。
+- **secret 校验顺序与共享计数**：`begin` 和 `confirm` 都强制校验 `secret`，且共享同一个 `s.failCount`（默认上限 5 次 `PAIRING_LOCKED`）；`begin` **先验 secret 再验 `deviceNonce` 与 `clientPubKey`**（避免向未持有 secret 者泄露 nonce/pubkey 规则）；`confirm` 同样先验 secret 再判状态/nonce。
+- `deviceNonce` 一律按原始字符串匹配 `NONCE_RE`（16–128 白名单字符），**绝不 `.trim()`**；重复 `begin` 只有 `deviceNonce` 与已绑定 `clientPubKey` 都一致才幂等返回，否则 `DEVICE_BINDING_MISMATCH`。
+- `beginPairingOnDevice({ pairingId, secret, deviceNonce, deviceName, model, platform='android', clientPubKey })` 成功固定返回 **4 键**：`{ ok:true, status:'AWAITING_DEVICE_CONFIRM', pairingId, expiresAt }`；不含 `secret` 回显或 token。
+- `confirmPairingOnDevice({ pairingId, secret, deviceNonce, approved })`：
+  - `approved !== true && approved !== false`（缺省/非布尔）→ `CONFIRMATION_REQUIRED`（不消费会话）；`approved === false` → `REJECTED` 墓碑并返回 `USER_REJECTED`。
+  - `deviceNonce !== s.boundDeviceNonce` → `DEVICE_BINDING_MISMATCH`；会话非 `AWAITING_DEVICE_CONFIRM` 或墓碑非重取命中 → `PAIRING_ALREADY_CONSUMED`/`PAIRING_EXPIRED`/`PAIRING_NOT_AVAILABLE`（墓碑 `REJECTED`/`LOCKED` 后再次访问映射 `PAIRING_NOT_AVAILABLE`）。
+  - **原子消费**：`approved === true` 进入同步临界区即同步置 `s.consumed = true` 并移入 `CONSUMED` 墓碑（在任何 `await` 之前），随后生成 `pfd_` token、`deviceRegistry.addDevice({ name, model, platform, tokenHash: sha(deviceToken) })`、`await configStore.save()`。
+    - `save()` 返回 false 或 Promise reject（`.catch(() => false)` 兜底）：回滚 `deviceRegistry.remove(rec.id)` 并清除墓碑 `deviceId` 关联，返回 `{ ok:false, errorCode:'PERSIST_FAILED', detail }`；会话**保持已消费墓碑**防重放签发。
+    - `plain-https` 模式成功返回 `{ ok:true, pairingId, deviceId, token, deviceName, relayTicket, relayTicketExpiresAt, controllerId }`（仅测试显式开启）。
+    - **正式 `ecdh-envelope` 模式成功固定返回 8 键**：`{ ok:true, pairingId, deviceId, deviceName, controllerId, tokenEnvelope, claimWindowExpiresAt, reusedEnvelope:false }`，其中 `tokenEnvelope` 固定 **7 键**（`v,alg,ephPubKey,iv,ciphertext,tag` + `expiresAt`），**绝不含明文 `token` 或 `relayTicket`**。
+- **30s 信封幂等重取窗口**：
+  - 首次 `confirm` 成功后 `claimWindowExpiresAt = now() + 30_000`，墓碑暂存 `claimEnvelope`、`claimSecretHash`、`claimNonceHash`、`claimWindowExpiresAt`、`claimRetries=0` 等（不含明文 token/secret）。
+  - 窗口内携带**相同 `secret` + 相同 `deviceNonce`** 再次 `confirm(approved:true)`：前 **2 次重取**（连同首次最多成功 **3 次**）返回固定 8 键同密文信封且 `reusedEnvelope:true`；错误 `secret` 或错误 `deviceNonce` 拒绝且**不消耗重取次数**。
+  - 第 **3 次重取**（第 4 次 confirm）或超过 30s 窗口：返回 `PAIRING_ALREADY_CONSUMED`。窗口到期或设备被撤销（`revokeDeviceTickets`）即调用 `clearTombClaim(t)` 清除全部 claim 字段。
 
-### 2.2 API 方法（纯 JS 同步状态机 + `async` 落盘点）
-1. `createPairing({ controllerId = 'local', deviceNameHint = '', modelHint = '', ttlMs } = {})`
-   - 返回 `{ ok:true, pairingId, secret, expiresAt, controllerId }`。
-   - **不生成任何二维码 URI、不修改 `office.js` / `web/index.html`**；返回值绝不含 `apiToken` 或已有设备 `token`。
-2. `beginPairingOnDevice({ pairingId, secret, deviceNonce, deviceName = '我的手机', model = '', platform = 'android' } = {})`
-   - 校验顺序：`pairingId` 存在（墓碑命中直接返回对应错误）→ 未过期（过期转 `EXPIRED`）→ `secret` 非空且哈希常量时间比对相等（错误累计失败计数，达阈值转 `LOCKED`）→ `deviceNonce` 合法（≥16 字符）。
-   - 首次合法请求把会话 `boundDeviceNonce` 绑定到该 `deviceNonce`，状态转 `AWAITING_DEVICE_CONFIRM`；同一 `deviceNonce` 重复 `begin` 返回幂等 `{ ok:true, status:'AWAITING_DEVICE_CONFIRM', pairingId }`（不重新签发新 secret）；不同 `deviceNonce` 一律 `DEVICE_BINDING_MISMATCH`（配对状态与设备身份绑定）。
-   - 返回结果**绝不含 `secret` 回显、绝不含 `deviceToken`**。
-3. `confirmPairingOnDevice({ pairingId, deviceNonce, approved } = {})`（模拟手机用户点击「确认授权」或「取消」）
-   - 非 `AWAITING_DEVICE_CONFIRM` 或墓碑状态 → 返回 `{ ok:false, errorCode:'PAIRING_ALREADY_CONSUMED' | 'PAIRING_EXPIRED' | 'PAIRING_NOT_AVAILABLE' }`（无 `token` 字段）。
-   - `deviceNonce !== session.boundDeviceNonce` → `DEVICE_BINDING_MISMATCH`。
-   - 已过期 → `PAIRING_EXPIRED`。
-   - `approved === false` → 同步转 `REJECTED` 墓碑、清除 secretHash，返回 `{ ok:false, errorCode:'USER_REJECTED' }`（不签发任何凭证）。
-   - `approved !== true`（缺省或非布尔 true）→ `CONFIRMATION_REQUIRED`（不消费会话，允许用户在有效期内补确认）。
-   - **原子单次消费**：`approved === true` 进入同步临界区时**立即同步**置 `session.consumed = true` 并移入墓碑（在任何 `await` 之前完成状态占位），并清除 `secretHash` 引用；随后才执行生成 `deviceToken` → `deviceRegistry.addDevice` → `await configStore.save()`。
-     - 并发两个相同 `pairingId` 的 `confirm` Promise 同时发起：第二个在进入同步临界区时立即看到墓碑 `CONSUMED`，返回 `PAIRING_ALREADY_CONSUMED`，`deviceRegistry.addDevice` 只被调用 **1 次**。
-     - 若 `configStore.save()` 返回 `false`：回滚刚加入的 `deviceRegistry.remove(id)`，返回 `{ ok:false, errorCode:'PERSIST_FAILED' }`（会话保持已消费墓碑，绝不重新放开导致重放双发 token）。
-   - 成功返回（**只在这一步返回给手机的响应中**含一次性下发的明文凭证）：
-     `{ ok:true, pairingId, deviceId, token: deviceToken, deviceName, relayTicket, relayTicketExpiresAt, controllerId }`。
-4. `verifyRelayTicket({ credential, role, deviceId, controllerId } = {})`（提供给 Relay `verifyAuth` 的凭证核销回调，同时支持 controller 票据）
-   - 供 Broker 签发两类短时 Relay 票据：
-     - 配对成功签发给手机的 `device` 角色票据：绑定 `{ role:'device', deviceId, controllerId }`；
-     - 桌面控制器主动出站连 Relay 的 `controller` 角色票据（另提供 `issueControllerTicket({ controllerId, ttlMs })`）：绑定 `{ role:'controller', controllerId }`。
-   - 票据记录内存存 `sha256` 哈希、`expiresAt`、绑定身份、`used:false`；验证时核对哈希、`role` 一致、声明的身份字段（若提供）与绑定身份完全一致（`deviceId` 不符返回 `IDENTITY_MISMATCH`）、未过期、未使用；**认证通过瞬间同步 `used = true` 单次核销**。
-5. `inspectPairing(pairingId)`（测试与状态查询用）：返回脱敏视图 `{ pairingId, state, createdAt, expiresAt, bound: Boolean(boundDeviceNonce), failCount }` —— **永不返回 `secretHash` 或 `secret`**。
-6. `stats()`：返回 `{ active, consumed, tombstones, issuedTicketsActive }` 供测试断言资源有界。
+### 2.3 `sealTokenEnvelope` 密码学参数（与 Kotlin `BrokerPairCrypto` 逐字节一致）
+- `sealTokenEnvelope({ tokenPlain, clientPubKeyB64url, pairingId, deviceNonce, ephPrivKeyBytes = null, ivBytes = null })` 返回固定 **6 密码学字段** `{ v:1, alg:'ECDH-P256-HKDF-SHA256-A256GCM', ephPubKey, iv, ciphertext, tag }`（`confirm` 内部加 `expiresAt` 组成 7 键）。
+- ECDH `prime256v1`（P-256），`clientPubKeyB64url` 必须 **87 字符 base64url、解码 65B、首字节 `0x04` 且在曲线上**（否则 `INVALID_CLIENT_PUBKEY`/抛错）；共享秘密 IKM **左补零到 32B**。
+- HKDF-SHA256（RFC 5869）：`salt = SHA256( pairingIdBytes + 0x3A(':') + 完整 deviceNonceBytes )`（向量 90B 输入、SHA-256 后 32B），`info = UTF8('phonefloat-broker-token-envelope-v1')`（**35 字节完整编码**），`L = 32`。
+- AES-256-GCM：IV 12B、tag 16B、`AAD = pairingIdBytes + 0x7C('|'，单字节竖线不含反斜杠 0x5C) + 完整 deviceNonceBytes`（向量同为 90B）；完整 UTF-8 不截断。
 
-### 2.3 与 6 位兜底码的关系
-- **现有 `POST /api/pair`、`pairing.code`（6 位数字）、`pairCodeEnv` 路径一行不改**。
-- U4a Broker 不替换旧接口，而是独立模块；测试会在同一隔离服务实例上同时验证：旧 6 位码配对可用 + 新 Broker 配对流程可用，互不影响。
+### 2.4 Relay 票据接口与撤销语义
+- `issueDeviceTicket({ deviceId, ttlMs? })` **模块内部返回固定 5 键**：`{ ok:true, deviceId, controllerId, relayTicket, expiresAt }`（**无 `role`、无 `relayUrl`**）；校验注册表存在且 `isDeviceAllowed(deviceId)` 为 true（失败 `DEVICE_NOT_FOUND`）；容量满 `TICKET_CAPACITY`。
+- `issueControllerTicket({ controllerId = defaultCtrl, ttlMs? })`：`strictControllerBinding=true` 时若解析出的 `requested` 参数 `!== defaultCtrl` 返回 `INVALID_CONTROLLER_ID`；成功返回 `{ ok:true, relayTicket, expiresAt, controllerId, role:'controller' }`。
+- `verifyRelayTicket({ credential, role, deviceId, controllerId })` 判定顺序：
+  `credential` 非空 → 哈希查 `t`（无则 `INVALID_CREDENTIAL`）→ `t.used`（是则 `CREDENTIAL_REUSED`）→ 过期 `CREDENTIAL_EXPIRED` → `role !== t.role` 则 `ROLE_MISMATCH` → 声明 `deviceId`/`controllerId` 非空时必须等于绑定值（否则 `IDENTITY_MISMATCH` 且**不烧票**）→ **`t.role==='device'` 时** `safeIsDeviceAllowed(t.deviceId)`（false 返回 `DEVICE_REVOKED` 且**不置 `used`**；`controller` 跳过）→ 全部通过后同步 `t.used = true` 并返回 `{ ok:true, role, ... }`。
+- `pruneTickets()` **只删已过期票据**，保留未过期已用票据到 TTL/sweep，以保证重放已用票精确返回 `CREDENTIAL_REUSED`。
+- `revokeDeviceTickets(deviceId)` 只删 `t.role === 'device' && t.deviceId === deviceId && !t.used` 的未用设备票并清除该设备墓碑 claim 字段，**绝不动 `controller` 角色票据**。返回 `{ removedCount }`。
+- `inspectPairing(pairingId)` 只返回脱敏视图（live：`{ pairingId, state, createdAt, expiresAt, bound, failCount }`；墓碑：`{ pairingId, state, closedAt, deviceId? }`；无则 `null`），**绝不返回 `secret`/`secretHash`/`deviceNonce`/`claimEnvelope`**。
+- `stats()` 实际返回 `{ activeSessions, tombstoneCount, consumedTombstones, unusedTickets }`。
 
 ---
 
-## 3. Relay 认证、会话与消息帧契约（`relay/relay-server.mjs`）
+## 3. HTTP 路由契约（`src/shared-controller.mjs`）
 
-### 3.1 监听与 WS 安全参数
-- `createRelayServer({ host = '127.0.0.1', port = 0, maxPayload = 65536, authTimeoutMs = 5000, handshakeTimeoutMs = 5000, maxBufferBytes = 512 * 1024, maxConnectionsPerIp = 200, maxAuthFailsPerMinute = 30, verifyAuth, onEvent } = {})`。
-  - `host !== '127.0.0.1'` 直接抛错拒绝启动（即使传 `0.0.0.0` 也 fail-closed，测试专门断言）。
-  - 端口默认 `0`；`start()` 后返回 `port`（真实 OS 随机端口）。
-- `ws` `WebSocketServer({ noServer: true, maxPayload, perMessageDeflate: false, handshakeTimeout: handshakeTimeoutMs, skipUTF8Validation: false })`。
-- HTTP：
-  - `GET /health` → `{ ok:true, service:'phonefloat-relay-isolated', connections: <n> }`（无设备名/凭证）；
-  - 其它任意 HTTP 路径（含 `/`）→ `404` 短 JSON（**Relay 不托管管理页**）。
-- WS upgrade：
-  - 仅路径 `/relay` 允许升级；其它路径（`/ws`、`/device`、`/` 等）返回 `403` 拒绝升级。
-  - 浏览器 Origin（若携带）不强制用于非浏览器 Relay 隧道（隧道主要靠首帧票据认证 + 60s 内超时）；单连接单角色。
+### 3.1 路由挂载与传输门禁 `isTransportSecureForBroker(req)`
+- D-07 设备面监听（`devicePort`）：`brokerHttpEnabled === true` 时硬白名单放行 `GET /health`、`POST /api/pair`、`POST /api/pair/broker/begin`、`POST /api/pair/broker/confirm`、`POST /api/relay-ticket`；B1/B2/撤销管理接口在 `devicePort` 上一律 403（且永不注册）。
+- management 面：P1/P2/R1 在 `brokerHttpEnabled` 下于通用 `pathname.startsWith('/api/')` 块**之前**挂载（各自内部只 `readJson(req, 4096)` 一次）；B1/B2 与 `POST /api/devices/revoke` 在 `checkApiToken` 之后复用同一解析 `body`（绝不二次读流）。
+- `isTransportSecureForBroker(req)`：socket TLS（`encrypted === true`）→ true；非回环 `remoteAddress` → false（即使伪造 `X-Forwarded-Proto: https` 也 false）；回环来源带 `x-forwarded-proto` 时仅当 `trustProxy === true` 且值去空白转小写后**精确等于 `'https'`**（`'https, http'` 等多值拒绝）才 true；回环不带 `x-forwarded-proto` → true（本机直连与 USB `adb reverse`）。
+- `readJson(req, 4096)`：非法 JSON 返回 `null` → HTTP 400 固定 3 键；超过 4096B 置溢出标志、排空流而不 `destroy()` socket，保证客户端收到 **HTTP 400 固定 3 键 JSON** 而非 ECONNRESET。
 
-### 3.2 首帧认证
-客户端连接后必须在 `authTimeoutMs` 内发送第一条文本帧（二进制帧直接 `close 1003`）：
-```json
-{ "type": "relay_auth", "role": "controller|device", "credential": "rt_...", "controllerId": "可选声明", "deviceId": "可选声明" }
-```
-- 非该类型的第一条消息或超时 → `close 4401`（或先发 `{type:'relay_auth_result', ok:false, errorCode}` 后 close）。
-- Relay 调用注入的 `async verifyAuth(authMsg)`（测试可注入包装 Broker `verifyRelayTicket` 的适配器；Relay 本身不 import Broker）：
-  - `verifyAuth` 成功返回 `{ ok:true, role:'controller', controllerId }` 或 `{ ok:true, role:'device', deviceId, controllerId }`。
-  - **Relay 只信任 `verifyAuth` 返回的身份字段**：若 `authMsg.deviceId` / `authMsg.controllerId` 有声明但与返回身份不一致（适配器或 Relay 双重核对）→ `IDENTITY_MISMATCH` 拒绝。即使认证成功，后续所有 `deviceId`/`controllerId` 路由身份均由服务端会话对象决定，客户端无法在后续业务消息里冒充别的设备或别的控制器。
-- 认证失败返回 `{ type:'relay_auth_result', ok:false, errorCode }` 后 `close 4401`；按来源 IP 累计每分钟认证失败次数，超过 `maxAuthFailsPerMinute` 后新连接直接拒绝。
-- 认证成功返回：
-  `{ type:'relay_auth_result', ok:true, role, relaySessionId, controllerId, deviceId? }`。
+### 3.2 各端点方法与精确键集合
+| 端点 | 鉴权与开关 | 成功 HTTP 与响应体 | 失败体规则 |
+|---|---|---|---|
+| **B1** `POST /api/pair/broker/create` | `brokerHttpEnabled && x-api-token`；`securityDegraded` 503；按 IP `30/60s` | HTTP 200 固定 **5 键** `{ ok:true, pairingId, secret, expiresAt, controllerId }`（供管理端画 QR；不含长期 token） | 固定 3 键（降级 503 `DEGRADED_MODE`；容量 503 `CAPACITY_EXHAUSTED` 带 `Retry-After: 30`；限速 429 `RATE_LIMITED`） |
+| **B2** `POST /api/pair/broker/inspect` | `brokerHttpEnabled && x-api-token` | HTTP 200 `{ ok:true, pairing: <inspectPairing 脱敏视图> }`（不存在 404 `{ok:false,detail}`） | 原 2 键 `{ok:false,detail}`（位于通用管理 API 鉴权块内） |
+| **P1** `POST /api/pair/broker/begin` | `brokerHttpEnabled` + 传输门禁 + IP 限速 + 非降级 | HTTP 200 固定 **4 键** `{ ok:true, status:'AWAITING_DEVICE_CONFIRM', pairingId, expiresAt }` | **固定 3 键** `{ ok:false, errorCode, detail }`（映射见 §3.3） |
+| **P2** `POST /api/pair/broker/confirm` | 同 P1 | HTTP 200：信封成功固定 **8 键**（内嵌 7 键 `tokenEnvelope`）；`approved:false` 取消为 **HTTP 200 固定 3 键** `{ ok:false, errorCode:'USER_REJECTED', detail }` | 除 `USER_REJECTED` 外所有失败均为非 200 **固定 3 键** |
+| **R1** `POST /api/relay-ticket` | `brokerHttpEnabled` + 传输门禁 + IP/设备限速 + `Authorization: Bearer <deviceToken>`（**不接受 `x-api-token` 代替**） | HTTP 200 **固定 6 键**（显式逐键构造，禁止 spread）`{ ok:true, deviceId, controllerId, relayTicket, expiresAt, relayUrl }`，其中 `relayUrl` 严格等于经校验的 `getConfiguredRelayPublicUrl()` 原字符串 | **所有非 200 一律固定 3 键** `{ ok:false, errorCode, detail }`（绝不附带票据/URL） |
 
-### 3.3 会话唯一性与顶号清理
-- 内存表：
-  - `controllersById: Map<controllerId, ControllerSession>`（每个 `controllerId` 一个活跃会话）；
-  - `devicesById: Map<deviceId, DeviceSession>`（每个 `deviceId` 一个活跃设备会话，记录其绑定的 `controllerId`）。
-- 同身份新连接认证成功时：关闭旧 socket（close code `4409` reason `'replaced_by_new_session'`），先通知/清理旧会话，再写入 Map。
-- `close` 事件清理必须核对 `Map.get(id) === session`：旧 socket 迟到的 `close` **绝不删除新会话、绝不误报设备下线**（沿用 B 阶段 R-3 防护原则）。
+**R1 十步顺序与 URL 无回退铁律**：
+1. `brokerHttpEnabled` 未开启不进入 R1（走原通用 `/api/` 401/404）；2. `isTransportSecureForBroker` false → 403 `HTTPS_REQUIRED`；3. 未认证 IP 失败桶 `peek` 预检 → 429 `RATE_LIMITED`（带 `Retry-After`）；4. `readJson(4096)` 与 `isPlainObject`（否则 400 `BAD_REQUEST`）；5. `Bearer` 经 `findActiveDeviceByToken`（含撤销拦截集）查不到 → 失败桶 `check(ipKey, true)` 记账（10/60s 上限），未超限返回 401 `UNAUTHORIZED`、越限返回 429；6. `body.deviceId` 非空且与反查 `dev.id` 不等 → 403 `IDENTITY_MISMATCH`（不调 `issueDeviceTicket`）；7. 已认证 `deviceId` 限速桶 `12/60s` → 429 `RATE_LIMITED`；8. `getConfiguredRelayPublicUrl()` **只读** `options.relayPublicUrl`（非空优先）或 `configStore.data.settings.relayPublicUrl`，先经 `validateRelayUrlForClient` 校验（非空原串、无首尾空白、`ws:`/`wss:`、`pathname === '/relay'`、无 `search`/`hash`/`username`/`password`、非回环 hostname 必须 `wss:`、回环允许 `ws:` 或 `wss:`）——为空或非法**立即 503 `RELAY_NOT_CONFIGURED`（带 `Retry-After: 30`）且 `issueDeviceTicket` 调用 0 次**（绝不回退 `relayLocalUrl`！）；9. 调 `issueDeviceTicket`（`DEVICE_NOT_FOUND` → 409 `DEVICE_NOT_FOUND`；`TICKET_CAPACITY` → 503 `CAPACITY_EXHAUSTED` 带 `Retry-After`）；10. 显式构造成功 6 键（`relayUrl === validatedRelayUrl`）。
+- 电脑侧 `relayClient` 注入 `getUrl` 闭包只读 `(configStore.data.settings.relayLocalUrl) || options.relayLocalUrl || ''`，且只在 `relayEnabled === true` 且本地 URL 非空时创建启动；与 R1 作用域完全隔离。
 
-### 3.4 路由与隧道帧（零业务缓存、零重放）
-1. **Controller → Device**（经 `src/relay-client.mjs` 发送）：
-   ```json
-   { "type": "relay_to_device", "deviceId": "d_xxx", "payload": { "type": "cmd", "id": 1, "action": "swipe", "dir": "up" } }
-   ```
-   Relay 收到后（仅认证为 `controller` 的连接可发此类型）：
-   - `payload` 必须是普通 JSON 对象，序列化后字节数 `<= maxPayload`；
-   - 查 `devicesById.get(deviceId)`，要求存在、且 **`devSession.controllerId === my.controllerId`**（控制器只能路由到绑定在自己名下的设备！否则回 `relay_route_error` `NOT_BOUND`）；
-   - 若设备不在线：立即回 `{ type:'relay_route_error', deviceId, errorCode:'PEER_OFFLINE' }`（同时之前通过 `relay_peer` 事件也会通知下线）；**绝不缓存待发指令、绝不在设备重连后补发**；
-   - 若设备 socket `bufferedAmount > maxBufferBytes`：立即回 `relay_route_error` `BACKPRESSURE`（**背压时拒绝写入而非无限堆积**）；
-   - 投递给设备的帧：**原样 JSON 字符串 `payload` 本身**（即标准 `{type:'cmd', ...}` 或 `{type:'ping'}`），模拟 Android Device 完全按现有 `/device` 协议收发，无需解析隧道壳。
-2. **Device → Controller**：
-   - Device 在认证后直接发送标准设备协议帧（`hello` / `ack` / `volume` / `pong` / `ping`）。
-   - 仅允许 `type ∈ {'hello','ack','pong','volume','ping'}`（其余类型如 `relay_to_device` 等隧道保留类型一律忽略或断开，防伪造隧道控制消息）。
-   - 若绑定的 controller 当前在线且属于同一 `controllerId`：Relay 包装发送给 controller：
-     `{ type:'relay_from_device', deviceId, relaySessionId, payload: <原设备帧> }`（`deviceId` 与 `relaySessionId` 由服务端会话填入，不可伪造）。
-   - 若绑定的 controller 当前不在线：**直接丢弃该实时帧**（不排队、不在控制器重连后投递过期 ACK/音量等）。
-   - **唯一会话级元数据例外（`hello` 握手同步）**：服务端在会话对象 `s` 上保留该设备当前隧道会话最近一次 `hello`（≤16KB，仅存 `hello`，绝不存 `cmd`/`ack`/`volume`；`s` 关闭或会话被替换后随旧 `s` 一并销毁，绝不跨 `relaySessionId` 复用）。原因：Android 真机只在 WebSocket `onOpen` 发送一次 `hello`，若设备先于控制器上线或控制器隧道闪断重连，实时 `hello` 被丢弃后手机不会重发，虚拟客户端会永久卡在 `protocolVersion=1, capabilities=[]`。因此控制器认证成功下发快照后，Relay 会紧接快照按 `relay_from_device`（携带该设备当前 `relaySessionId` 与 `s.lastHello`）向控制器同步各在线设备当前会话的最近 `hello`；若某设备尚无 `hello` 则不发送。
-3. **会话感知与控制面消息**（Relay → Controller）：
-   - 控制器认证成功 → 立即下发 `{ type:'relay_peer_snapshot', devices: [ { deviceId, relaySessionId }, ... ] }`（当前绑定在该 `controllerId` 下的所有在线设备），随后立即按上文规则同步各会话缓存的最近 `hello`（`relay_from_device` 形式，保持同一 `relaySessionId`）。
-   - 设备上线/顶号替换 → 向绑定 controller 发 `{ type:'relay_peer', event:'up', deviceId, relaySessionId }`。
-   - 设备下线（仅当前 Map 会话关闭）→ 向绑定 controller 发 `{ type:'relay_peer', event:'down', deviceId, relaySessionId }`。
-   - 隧道内心跳：Relay 定期发送协议 ping（`ws.ping()`），30s 未收到 pong 终止连接；客户端发来的 JSON `{type:'ping'}` 由 Relay 回 `{type:'pong'}`（隧道控制消息，不路由到对端）。
-   - 其它来源控制类型（如 `{type:'relay_ping'}` 等内部保活）不计入设备业务帧。
+### 3.3 P1/P2 错误码 → HTTP 映射（除注明外均固定 3 键）
 
----
-
-## 4. 本地 `src/relay-client.mjs` 与 `CommandManager` 桥接契约
-
-### 4.1 零依赖实现
-- `src/relay-client.mjs` 仅 import `node:crypto` 与可选相对模块；WebSocket 使用 Node 22 内置全局 `WebSocket`（或由 `webSocketFactory` 参数注入，便于单元测试替换）。
-- **严禁**在 `relay-client` 中断线期间缓存 `cmd` 队列、严禁重连后重发上次未回 ACK 的指令：
-  - 隧道未连接（`ws.readyState !== 1`）时 `vClient.sendJson` 立即返回 `false`；
-  - 隧道断开瞬间主动拆除所有虚拟设备客户端，使本地 `connectionManager` 触发既有 `failClientPending` 钩子，把所有在途指令结算为 `UNKNOWN`（`DISCONNECTED`）。
-
-### 4.2 虚拟设备客户端对象 `vClient`（供现有 `connection-manager` 与 `device-backend` 使用）
-字段与现有 `ws-codec.makeClient` 产出的设备客户端对齐：
-```js
-{
-  kind: 'device',
-  deviceId,                        // 来自 Relay relay_peer / relay_from_device 服务端字段
-  sessionId: deviceRelaySessionId, // 等于该设备隧道的 relaySessionId（V2 cmd.sessionId 与它一致）
-  protocolVersion: 1,              // 初始 1，收到设备真实 hello(protocolVersion:2) 后由现有 handleDeviceMessage 更新为 2
-  clientVersion: '',
-  capabilities: [],
-  maxVolume: 15,
-  lastSeen: Date.now(),            // 每次收到该设备消息或 pong 时刷新
-  closed: false,
-  connectedVia: 'relay-tunnel',
-  sendJson(obj) { /* 通过 tunnel 发送 {type:'relay_to_device', deviceId, payload:obj}，隧道断开或该 vClient 已非当前映射则返回 false */ },
-  ping() { this.sendJson({ type: 'ping' }); },
-  close() { /* 幂等关闭虚拟客户端并触发 detach */ },
-}
-```
-- `relaySessionId` 匹配安全：`relay_from_device` 携带的 `relaySessionId` 若与当前 `vClient.sessionId` 不一致（例如设备在 Relay 侧重连换了隧道会话但旧帧迟到）→ 忽略该帧（防迟到旧会话 ACK 污染新会话）。
-- 设备上下线事件 → `relay-client` 调用 `bridge.attachVirtualDevice(vClient)` / `bridge.detachVirtualDevice(vClient)` / `bridge.handleVirtualDeviceMessage(vClient, msg)`（这三个方法挂在 `shared-controller.mjs` 返回对象上，内部直接复用现有 `connectionManager.addDeviceSocket/removeDeviceSocket` 与 `handleDeviceMessage` → **ACK 来源 socket 引用核对、D-04 锁定/不抢占、音量确认更新、宏与自动浏览全部零改动复用**）。
-- 当 `bridge` 检测到设备因隧道中断而下线时，不会向 `commandManager` 发送任何重发指令；重连后仅处理新产生的 `commandId`。
-
-### 4.3 Relay 重启恢复语义（隔离测试验证）
-1. Relay 进程/实例停止 → `relay-client` 检测到 `close` → 立即标记隧道断开、拆除所有 `vClient`（所有 pending 指令变 `UNKNOWN` 且不重发）、开始指数退避重连（初始 `reconnectBaseMs`，上限 `reconnectMaxMs`，带少量抖动）。
-2. 新 Relay 实例在新随机端口启动 → `relay-client` 的 `getUrl()` 动态返回最新 URL → 自动重连并发送新的首帧认证票据（注意：单次核销 `relayTicket` 在重连时需要新票据——因此 `relay-client` 支持注入 `getCredential: async () => string` 函数，每次重连由调用方/Broker 签一张新一次性票据，**避免重连使用已消费票据被拒**！）。
-3. 模拟手机在 Relay 重启后重连新 Relay → Relay 下发 `relay_peer_snapshot` / `relay_peer up`（若手机先于控制器上线且已在当前隧道会话发过 `hello`，Relay 在快照后立即以 `relay_from_device` 同步该会话最近 `hello` 恢复 `protocolVersion=2` 与 `capabilities`）→ `relay-client` 挂接 `vClient` 并恢复能力元数据 → 新指令恢复下发；旧 `commandId` 与过期 `ack` 绝不重发/补投。
-
----
-
-## 5. 错误码字典（局部协议错误码放 `errorCode`，不污染 7 态 `executionStatus`）
-
-| 模块 | errorCode | 含义与触发 |
+| 内部错误码 | HTTP | 对外 `errorCode` |
 |---|---|---|
-| Pairing | `PAIRING_NOT_FOUND` | pairingId 不存在 |
-| Pairing | `PAIRING_EXPIRED` | 超过 TTL（懒过期即时迁移墓碑） |
-| Pairing | `PAIRING_SECRET_MISMATCH` | secret 哈希不匹配（连续错达阈值锁死 `PAIRING_LOCKED`） |
-| Pairing | `PAIRING_LOCKED` | 错误次数超限作废 |
-| Pairing | `PAIRING_NOT_AVAILABLE` | 当前状态不允许该操作（如未 begin 直接 confirm） |
-| Pairing | `DEVICE_BINDING_MISMATCH` | deviceNonce 与已绑定 nonce 不一致 |
-| Pairing | `CONFIRMATION_REQUIRED` | 未明确 `approved:true`（不消费会话） |
-| Pairing | `USER_REJECTED` | 手机用户点击取消，配对作废 |
-| Pairing | `PAIRING_ALREADY_CONSUMED` | 配对已消费（重复消费 / 重放），响应绝不含 token |
-| Pairing | `PERSIST_FAILED` | config.json 写盘失败，已回滚新增设备且配对保持已消费防重放 |
-| Relay Auth | `INVALID_CREDENTIAL` | 票据未知或哈希不匹配 |
-| Relay Auth | `CREDENTIAL_EXPIRED` | 票据已过期 |
-| Relay Auth | `CREDENTIAL_REUSED` | 一次性票据已被使用（重连需换新票据） |
-| Relay Auth | `ROLE_MISMATCH` | 票据角色与请求 role 不符 |
-| Relay Auth | `IDENTITY_MISMATCH` | 声明的 deviceId/controllerId 与票据绑定身份不符 |
-| Relay Auth | `AUTH_REQUIRED` / `AUTH_TIMEOUT` | 首帧非认证帧或超时未认证 |
-| Relay Route | `PEER_OFFLINE` | 目标对端不在线（未缓存帧） |
-| Relay Route | `NOT_BOUND` | 控制器试图路由到未绑定在自己名下的设备（跨控制器越权） |
-| Relay Route | `BACKPRESSURE` | 目标 socket `bufferedAmount` 超阈值，帧未写入 |
-| Media (U3) | `PERMISSION_REQUIRED` | 手机未授予通知使用权（MediaSession 权限入口未开） |
-| Media (U3) | `NO_ACTIVE_SESSION` | 已授权但当前无活跃媒体会话（或指定包名无会话） |
-| Media (U3) | `AMBIGUOUS_SESSION` | 多个媒体会话且无法唯一判定目标，拒绝乱控（需指定 `packageName`） |
-| Media (U3) | `UNSUPPORTED` | 不支持的媒体动作 / Mock 不模拟媒体会话 / 旧客户端无 `mediaSession` 能力 |
+| JSON 非法 / 超 4096B / 字段类型非 string（或 `approved` 非 boolean） | 400 | `BAD_REQUEST` |
+| `INVALID_DEVICE_NONCE` / `INVALID_CLIENT_PUBKEY` | 400 | 同名 |
+| `CONFIRMATION_REQUIRED` | 400 | `CONFIRMATION_REQUIRED` |
+| `PAIRING_NOT_FOUND` / `PAIRING_SECRET_MISMATCH` | 403 | **`PAIRING_INVALID`**（统一防枚举，detail 固定文案不回显输入） |
+| 非回环明文 `isTransportSecureForBroker=false` | 403 | `HTTPS_REQUIRED` |
+| `PAIRING_EXPIRED` | 410 | `PAIRING_EXPIRED` |
+| `PAIRING_ALREADY_CONSUMED` / `PAIRING_NOT_AVAILABLE` / `DEVICE_BINDING_MISMATCH` / `PAIRING_LOCKED` | 409 | 同名 |
+| `USER_REJECTED` | **200** | `USER_REJECTED`（`ok:false` 3 键） |
+| `PERSIST_FAILED` | 500 | `PERSIST_FAILED` |
+| `PAIRING_CAPACITY` / `TICKET_CAPACITY` | 503 | `CAPACITY_EXHAUSTED`（带 `Retry-After`） |
+| 限速 | 429 | `RATE_LIMITED`（带 `Retry-After`） |
+| `securityDegraded === true` 时新配对（P1/P2/B1） | 503 | `DEGRADED_MODE`（固定 3 键） |
+| `securityDegraded === true` 时旧 6 位码 `POST /api/pair` | 503 | 保留原 2 键兼容形状 `{ ok:false, detail }`（不带 `errorCode`） |
 
-以上所有错误响应均保证：**不含 `token`、`secret`、`credential`、`apiToken` 值**。
+### 3.4 限速（`src/broker-rate-guard.mjs`，F06）
+- `createRateGuard({ windowMs = 60_000, maxRequests = 20, maxFails = 10, maxKeys = 10_000, now })` 返回 `{ check, peek }`（零第三方依赖）。
+- `check(key, isFailure = false)`：桶懒重置；每次 `requests += 1`，`isFailure` 时 `fails += 1`；`allowed = requests <= maxRequests && fails <= maxFails`；返回 `{ allowed, retryAfterSec, remaining }`（非负整数）。`maxKeys` 满时先清过期桶、仍满则对新 key 保守拒绝（`retryAfterSec >= 1`），防伪造 IP 撑爆内存。
+- `peek(key)`：**只读预检**，返回同形状结果且不改桶计数；已有桶时 `allowed = (b.requests < maxRequests && b.fails < maxFails)`（判断余量是否够下 1 次请求）。F02 入口先 `peek`（满额直接 429、不进入业务），得出业务结果后再 `check(ipKey, isFailure)` 单次记账；若记账越限（防御性兜底）本次响应同样改写为 429。精确保证前 20 次请求放行/第 21 次 429 不进 broker，前 10 次安全失败放行/后续失败桶预检 429 不进 broker。
+- `X-Real-IP` 采信规则（`resolveBrokerRateLimitIp`）：仅 `trustProxy === true` 且直连 socket 为回环反代（`isLoopbackAddress(remoteAddress)`）时，采信经 `net.isIP` 校验合法的单 IP 字面量 `X-Real-IP`（拒绝多值、带端口、任意字符串）；其余一律用 `socket.remoteAddress`，防止伪造 `X-Real-IP` 绕过限速。
+
+---
+
+## 4. 撤销持久化 WAL、降级状态机与 `R-REV` 闭环（F02 / §七）
+
+### 4.1 磁盘日志与启动顺序
+- 日志文件 `<DATA_DIR>/revocations.jsonl`，**只追加 JSON 行** `{ v:1, id, tokenHash, revokedAt }`（只存哈希，不含明文 token）。
+- 内存硬拦截集 `blockedDeviceIds` / `blockedTokenHashes` **只增不减**；`persistedRevocationKeys` 在 WAL 串行写队列 `walWriteQueue` 内去重，防止重试写重复行。`walWriteQueue` 串行执行 `open('a') → writeFile → handle.sync() (fsync) → close()`。
+- `restoreRevocationsFromDiskSync()` 在 `start()` 第一行同步执行（仅 `testFaultHooks.beforeWalRestore` 测试钩子可在其前 await），**严格先于**初始 `configStore.save()`、`ensurePersistentControllerId`、`startInternalRpcServer`、公共 `listenHttp`、定时器与 `relayClient.start()`：
+  - 文件不存在（`ENOENT`）正常跳过；其它任何读取 IO 错误、或**任何非空坏行 / 部分写入残行 JSON 解析失败** → 抛异常使 `start()` reject → `server.mjs` `process.exit(1)`（宁可拒启动也不丢弃可能的撤销意图；部分写入残行测试断言拒启动而不是跳过）。
+  - 合法记录加入 `blocked*` 集合并去重，对 `configStore.data.devices` 原地 `splice` 过滤掉所有已撤销设备。
+  - 恢复后再执行初始 `save()` 清理磁盘 `config.json` 镜像；但 `revocations.jsonl` 保留为权威防复活依据（即使 `config.json.bak` 含旧设备，主文件损坏回退读 `.bak` 后仍被 WAL 过滤）。
+
+### 4.2 `revokeAndRemoveDevice(id)` 固定 8 键与 4 状态枚举
+所有路径显式逐键构造固定 **8 键**：`{ ok, deviceId, journalPersisted, configCleaned, runtimeBlocked, revocationStatus, errorCode, detail }`。WS `forgetDevice` 与 HTTP `POST /api/devices/revoke`（`x-api-token` 管理鉴权，仅 management 面）共用此入口。
+
+| `revocationStatus` | 触发 | 字段与行为铁律 |
+|---|---|---|
+| `PERSISTED` | WAL fsync 成功且 `configStore.save()` 成功 | `ok:true, journalPersisted:true, configCleaned:true, runtimeBlocked:true, errorCode:null` |
+| `PERSISTED_CONFIG_PENDING` | WAL fsync 成功但 `config.json` `save` 失败（返回 false 或抛错） | `ok:false, journalPersisted:true, configCleaned:false, runtimeBlocked:true, errorCode:'CONFIG_SYNC_PENDING'`；**不进入 `securityDegraded`**（WAL 已持久，重启仍安全） |
+| `REVOCATION_PERSIST_FAILED` | WAL 追加/fsync 抛错 | `ok:false, journalPersisted:false, configCleaned:false, runtimeBlocked:true, errorCode:'REVOCATION_PERSIST_FAILED'`；**跳过 `configStore.save()`**（不把未落 WAL 的删除写进主配置/备份），内存 `blocked*` **不回滚**，进入 `securityDegraded=true`，暂停新配对但不中断既有正常设备指令；后台按 `revocationRetryIntervalMs`（默认 15s，可配）自动重试（也可 `retryPendingRevocationsNow()` 手动触发）；重试成功后清 `securityDegraded=false`、补 `save` 且 WAL 中该记录恰好 1 行（Set 去重） |
+| `NOT_FOUND` | 注册表查无此 `id` | `ok:false, journalPersisted:false, configCleaned:false, runtimeBlocked:false, errorCode:'DEVICE_NOT_FOUND'`；**0 写盘操作**（不写 WAL、不调 save） |
+
+- 踢线与断开顺序（避免 `ws-codec` `if (client.closed) return` 吞帧陷阱）：先 `removeDeviceSocket`（结算本 socket 在途 pending 为 `UNKNOWN`）→ `sendJson({type:'error', detail:'device_removed'})` → `close(4412, 'device_revoked')` → 兜底清理。`sendControl` 发送 `relay_kick_device` 用 `try/catch` 包裹，返回 false 或抛异常只记 `device.revoke_kick_deferred` 审计，**绝不回滚本地删除或拦截集**。
+- `isDeviceAllowed` / `isDeviceActive` / `findActiveDeviceByToken` 统一覆盖 `/device` 升级（Bearer 优先 `?token=` 回退）、R1、`handleDeviceMessage` 首行守卫、`attachVirtualDevice` 与 `handleVirtualDeviceMessage` 入口。离线快照携带已撤销设备时：拒绝挂载、`close` 虚拟客户端、按 3s 节流补发 `relay_kick_device`。
+- **物理极限窗口（`BLOCKED-REV-DISK`）**：若撤销时连 WAL 也写失败且未重试成功，进程即被 `SIGKILL`/断电，磁盘上既无新 `config.json` 也无 WAL 记录，重启后该设备会重新出现。测试以真实 `SIGKILL` 实证了该窗口存在；因此 `REVOCATION_PERSIST_FAILED` 绝不当作撤销持久化成功，返回 `ok:false` 并告警。
+
+### 4.3 诊断与 `publicState`
+- `publicState()` 新增非敏感布尔 `securityDegraded`（旧前端只读已知字段不受影响）。
+- 返回对象新增：`pairingBroker`、`revokeAndRemoveDevice`、`retryPendingRevocationsNow`、`getRevocationDiagnostics()`（每次返回新对象 `{ securityDegraded, revocationRestoredPerfMs, firstListenPerfMs, revocationRestoredAtMs, firstListenAtMs, bootSteps:[...], pendingPersistCount }`）、`isTransportSecureForBroker`，以及只读 getter `relayClient`、`localControllerId`、`internalRpcPort`。
+- `stop()` 顺序：清 `heartbeatTimer`/`brokerSweepTimer`/`revocationRetryTimer` 所有定时器 → 先 `await relayClient.stop()` 停出站隧道 → 关内部 RPC server / 本地 HTTP server / 残余客户端连接 → `configStore.flush()` 与 `auditLog.flush()`。
+
+### 4.4 同机跨进程内部验票 RPC（`INTERNAL_BROKER_SECRET`）
+- `INTERNAL_BROKER_SECRET` 非空（要求 ≥32 字符）时，`start()` 在 WAL 恢复完成后、公共 `listenHttp` 前启动 `http.createServer` 绑定 **`127.0.0.1` 的 OS 随机端口（`port:0`）**，提供 `POST /internal/broker/verify-relay-ticket`。
+- 三重保护：强制 socket `remoteAddress` 为回环（永不采信转发头）；Header `Authorization: Bearer <secret>` 以 sha256 + `timingSafeEqual` 比对；请求体 `readJson(4096)` 与失败限速。鉴权失败/非回环/限速用 401/403/429，body 非法用 400，业务结果（无论接受或拒绝）统一 **HTTP 200** 最小结果 `{ ok:true, role, deviceId?, controllerId }` 或 `{ ok:false, errorCode }`。
+- 客户端 `createInternalBrokerRpcVerifyAuth({ endpointUrl, secret, timeoutMs = 2000 })`：强制 `http:` 且回环 host、secret ≥32（否则构造时抛错）；用内置 `fetch` + `AbortSignal.timeout(timeoutMs)`（默认 2s < Relay 默认验票超时 3s）；任何非 200、超时、网络错、非法 JSON 一律捕获返回 `{ ok:false, errorCode:'AUTH_UNAVAILABLE' }`（fail-closed，绝不本地放行）。
+- 跨公网 VPS Relay（另一台公网机）到家庭 NAT 后本地 Broker 的在线验票通道未选定/未实现，标 **`BLOCKED-B`**（AP-6c 冻结）；同机回环跨进程拓扑不受阻塞且已由独立 OS 子进程测试验证。
+
+---
+
+## 5. Relay Server 与 `relay-client`（F04 / F03）
+
+### 5.1 `relay/relay-server.mjs`（F04）
+- 保持硬限制 `host === '127.0.0.1'` 且 `port === 0`、路径仅 `/relay`、`ws` `perMessageDeflate:false`、不托管管理页（其它 HTTP 404，非 `/relay` 升级 403）、首帧 `relay_auth`（否则 4401）。
+- **复合设备键** `devKey(controllerId, deviceId) = "${controllerId}:${deviceId}"`：`devicesById` 所有存取（认证写入、同命名空间顶号、快照循环、`relay_to_device` 路由、close 引用核对 `devicesById.get(dKey) === s`）全部使用复合键；快照与 `relay_from_device` 输出给控制器的 `deviceId` 仍为**裸 `s.deviceId`**。
+- `hasDeviceUnderOtherController(deviceId, myControllerId)`：目标只存在于他人命名空间时返回 `NOT_BOUND`（跨控制器越权拒绝），完全不存在时路由回 `PEER_OFFLINE` / kick 幂等静默。
+- **顶号与防互踢**：只有**同一 `controllerId` 下相同 `deviceId`** 的新连接才顶掉旧会话（旧 socket close `4409` reason `'replaced_by_new_session'`）；不同 `controllerId` 下同名 `deviceId` 互不顶号、互不串路由。`controllersById` 仍按 `controllerId` 唯一会话与 `4409` 防劫持。
+- **`relay_kick_device`（仅认证为 `controller` 角色可发）**：`{ type:'relay_kick_device', deviceId }`：
+  - 本命名空间存在该设备且在线：向手机发 `{ type:'error', detail:'device_removed' }` 并 `closeSessionSocket(dev, 4412, 'device_revoked')`，记 `device.kick_requested`；
+  - 本命名空间无此设备但他人命名空间存在同名：回 `NOT_BOUND` 路由错误，绝不踢他人设备；
+  - 不存在：`return` 幂等静默收敛。
+- 设备上行 `DEVICE_UPLINK_TYPES = {'hello','ack','pong','volume','ping'}`（其余 `relay_*` 伪造帧忽略并记 `device.invalid_type`）；会话级只缓存最近一条 `hello`（≤16KB，不缓存 `cmd`/`ack`/`volume`），控制器接入快照后同步给控制器。
+
+### 5.2 `src/relay-client.mjs`（F03，**源码 0 import**）
+- 保持 **0 `import` 语句**（URL 解析用全局 `URL`）；继续使用注入式 `getUrl`、`getCredential`、`webSocketFactory`、`bridge`。
+- **非回环 WSS 门禁**：`connect()` 在调用 `getCredential()` 与 `webSocketFactory` **之前**用全局 `URL` 解析目标地址：仅允许 `wss:`，或回环 hostname（`127.0.0.1`/`localhost`/`[::1]`）的 `ws:`；非回环 `ws://` 不建 socket、**不调用 `getCredential()`**、不签票，触发 `onStatus({ event:'insecure_ws_rejected' })` 后按退避等待重试。
+- **`sendControl(obj)`**：只放行 `obj?.type === 'relay_kick_device'` 且 `typeof obj.deviceId === 'string'` 的消息，调用 `rawSend(obj)` 并返回其布尔结果（`true` = 已交 socket 发出；`false` = 离线或缓冲超限未发出）；其它类型直接返回 `false`；**离线/失败绝不缓存、绝不重连补发**。
+
+---
+
+## 6. Android 端契约（F10–F14）
+
+### 6.1 纯 Kotlin `BrokerPairPayload.kt`（F13）
+- 顶层 `sealed class PairPayload` 精确 3 子类：`Legacy(server, code)`、`Broker(server, pairingId, secret, expiresAt: Long)`、`Rejected(reason)`。
+- `BrokerPairPayloadParser.parse(query: Map<String, String?>, nowMs: Long, releaseBuild: Boolean = true): PairPayload`：
+  - `v` 为 `null` 或空串 → Legacy 分支（拒混入 `pairingId`/`secret`/`exp`；`isAllowedPairServerUrl` 通过且 `code` 匹配 `^\d{6}$`）。
+  - `v == '2'` → V2 严格键白名单 `{v, server, pairingId, secret, exp}`（其它任何键含 `code`/`token`/`relayTicket` 均 `Rejected`）；校验 `server` URL 白名单、`pairingId` 35 字符正则、`secret` 32 字符正则、`exp` 13 位数字字符串且 `exp` 位于 **`(nowMs - 5000, nowMs + 600_000]`**（左开右闭）以及 `encServer.length <= 200`、`server.length <= 200`、URI UTF-8 字节数 `== 133 + encServer.length` 且 `<= 333`。成功返回 `PairPayload.Broker`。
+  - 其它任何非空 `v` → `Rejected`（不降级为 Legacy）。
+- `isAllowedPairServerUrl(rawUrl, releaseBuild = true)`：`https://` 合法且 `java.net.URI` 解析 `host` 非空、无 userinfo、无 fragment（含 `#` 即拒）、无 query、无控制符/空白、长度 ≤200 → true；`http://` 仅 `host` 为 `127.0.0.1`/`localhost`/`::1`（含 `[::1]`）→ true；**其它一律 false，`releaseBuild` 参数绝不放宽非回环 HTTP**。
+- 纯 Kotlin 实现，零 `import android.*` 与 `import org.json`（JVM 单测已核实）。
+
+### 6.2 纯 JCA `BrokerPairCrypto.kt`（F12）
+- `data class TokenEnvelopeDto(val v: Int, val alg: String, val ephPubKey: String, val iv: String, val ciphertext: String, val tag: String, val expiresAt: Long)`（7 字段）。
+- `BrokerPairCrypto` 公开方法固定 4 个：`generateDeviceNonce(): String`（43 字符）、`generateEphemeralKeyPair(): KeyPair`（`secp256r1`）、`encodeUncompressedPublicKey(publicKey: PublicKey): String`（87 字符 base64url，65B 点）、`decryptTokenEnvelope(privateKey: PrivateKey, envelope: TokenEnvelopeDto, pairingId: String, deviceNonce: String): String`（**固定 4 参数**）。
+- 解密内部铁律：校验 `v==1`、`alg == TOKEN_ENVELOPE_ALG`；`ephPubKey` 校验 87 字符/65B/`0x04`/坐标范围与 P-256 曲线方程；`iv` 12B、`tag` 16B；`Mac("HmacSHA256")` 手写 RFC 5869 extract+expand（salt = SHA-256 的 32B 输入作 HMAC key，`info` 35B）；IKM 左补零 32B；AAD `pairingId UTF8 + byteArrayOf(0x7C) + deviceNonce UTF8` 完整拼接不截断；AES-256-GCM 拼接 `ciphertext + tag` 传 `doFinal`；解出字符串必须匹配 `pfd_[0-9a-f]{48}`（52 字符）否则抛异常拒绝。另有 `internal` 确定性加密 helper 仅供正向固定向量比对测试使用。
+
+### 6.3 `MainActivity.kt`（F10）
+- `applyPairPayload` 先拒绝非 `phonefloat://pair` scheme/host 与重复 query 参数，再调 `BrokerPairPayloadParser.parse(queryMap, nowMs, true)`：`Legacy` 走原逻辑；`Broker` 存内存 `PendingBrokerPair`（预生成 43 字符 `deviceNonce` 与临时 EC 密钥对供重试复用）、`codeEt.setText("")`、弹 `showBrokerPairConfirmDialog`；`Rejected` 清内存并 toast「二维码内容不对：…」退出，不发网络请求。
+- `startBrokerPair` 顺序：用户点「确认授权并连接」→ 校验 URL 与未过期 → `POST begin` → `POST confirm` → 在清内存前用 `decryptTokenEnvelope(kp.private, envelope, p.pairingId, p.deviceNonce)` 解密 → 原子 `commit()` 写原 prefs **4 键**（`serverUrl, token, deviceId, deviceName`，写失败不启动服务）→ 清零内存 secret/nonce/keypair 引用 → `startConnectionService()`。
+- 响应丢失重试：仅捕获 `IOException`，**最多重试 2 次**（共最多 3 次请求）、仅在窗口起点起 **≤20s** 本地保守窗口内、每次发送**完全相同的 body 字符串**；任何非 2xx 或 `ok != true` 业务拒绝（含 HTTP 200 `USER_REJECTED`）立即抛 `BusinessPairException` 停止不重试。失败绝不清空或覆盖旧 prefs 绑定；取消尽力 POST 一次 `approved:false` 并清内存，不改旧 prefs。
+- `handlePairIntent` 同时执行 `intent.setData(null)` 与 `setIntent(intent)` 防 `onResume` 重放。`startPair()` URL 校验用 `BrokerPairPayloadParser.isAllowedPairServerUrl(base, true)`。`isAccessibilityEnabled()` 用精确 `ComponentName` 包名与完整类名比对替代 `contains`；无障碍按钮文案读 `getString(R.string.acc_label)`。
+- `SharedPreferences("pf")` 4 键、`ScanActivity.kt`、`AndroidManifest.xml` 零改动。
+
+### 6.4 纯 `RelayAuthSession.kt`（F14）与 `PhoneConnectionService.kt`（F11）
+- 顶层 `sealed class Action` **精确 7 种子类**（编译期 `when` 无 `else` 穷举验证）：`FetchTicket(delayMs=0L)`、`SendTicket(ticket)`、`SendHello`（object）、`RetryWithFreshTicket(delayMs)`、`SuspendMs(delayMs)`、`ClearTokenAndStop`（object）、`StopAuthError(reason)`。
+- `RelayAuthSession` 成员签名：`var attempts: Int`（`private set`）、`setTicket(ticket, expiresAtMs)`（重置 `dispatched=false`/`authenticated=false` 但**不清 `attempts`**）、`hasUsableCachedTicket(nowMs)`（精确 `!dispatched && ticket非空 && nowMs < expiresAtMs - 30_000`）、`onTcpOpen(nowMs)`（不清 `attempts`）、`onBeforeSendAuth(ticketToSend): Boolean`、`onAuthResult(ok, errorCode, nowMs): Action`、`onSocketClosed(closeCode, detailDeviceRemoved=false, isReplacedError=false, nowMs): Action`。
+- 迁移规则：
+  - `onAuthResult(true, ...)`：`attempts=0`、清本地票引用、返回 `Action.SendHello`。
+  - `onAuthResult(false, code, ...)`：失败计数递增（同一 socket 只计一次）；`CREDENTIAL_EXPIRED`/`CREDENTIAL_REUSED`/`INVALID_CREDENTIAL`/`AUTH_REQUIRED`/`AUTH_TIMEOUT` → `RetryWithFreshTicket`（指数退避 1s/2s/4s…封顶 30s）；`IDENTITY_MISMATCH`/`ROLE_MISMATCH` → 幂等终态 `StopAuthError`（停止报错不清 token）；`DEVICE_REVOKED` → 幂等终态 `ClearTokenAndStop`。
+  - `onSocketClosed`：`closeCode==4412` 或 `detailDeviceRemoved` **任一独立条件** → 幂等 `ClearTokenAndStop`（终态后后续回调仍返回同一终态 Action）；`closeCode==4409` 或 `isReplacedError` → `SuspendMs(60_000 + floorMod(nowMs, 10_000))`（≥60s）；`closeCode==4401`（含未收到 `auth_result` 直接 4401）→ `RetryWithFreshTicket` 重新换票并计一次失败；`4400` → `StopAuthError`；普通网络断开 `1006` 等 → `FetchTicket`（带退避）。
+- `PhoneConnectionService`：`transportMode` 从 prefs 只读（可选键 `transportMode`，默认 `'auto'`，不写原 4 键）。所有通道切换统一 `generation++`、移除重连回调、关旧 socket，回调首行 `if (gen != generation || stopped) return`。
+  - `connectDirect`：只连 `/device`（非回环强制 `https→wss`；非回环 `http` 明文拒绝发送 token），保留原 Bearer 优先与 401 query-token 单次回退，`onOpen` 发 `hello`（直连 `attempts=0`），绝不发 `relay_auth`。
+  - `connectRelay`：后台线程 POST `$base/api/relay-ticket`（Header `Authorization: Bearer <deviceToken>`，body `{}`），HTTP 200 且 `ok` 为 true 时显式读取全部 6 键并校验类型、`relayTicket.startsWith("rt_")`、`deviceId` 与本地 prefs 一致（不一致 `IDENTITY_MISMATCH` → `StopAuthError`）、`isValidRelayWsUrlForDevice(relayUrl)`。
+  - URL 零回退：WS 只连接 `bundle.relayUrl`（本次 R1 下发），**不读 `prefs.relayUrl`、不由 `serverUrl` 拼 `/relay`、不把 `/device` 当 Relay 发 `relay_auth`**，WS 请求头也不携带长期 `deviceToken`（只发一次性 `relay_auth` 帧 `{type:'relay_auth', role:'device', credential, deviceId, controllerId}`）。
+  - Relay `onOpen` 不清 `attempts`、调用 `relaySession.onTcpOpen(now)`；在 `SendTicket` 分支先 `onBeforeSendAuth` 成功才发送 `relay_auth`；只有 `relay_auth_result.ok`（`onAuthResult` → `SendHello`）后才发送 `hello`（`protocolVersion:2` 与 `capabilities` 原样含 `mediaSession` 等）。`auto` 模式 R1 非致命失败设置内存冷却（尊重 `Retry-After` 且 ≥30s）并调 `connectDirect()` 回退直连；`device_removed`/`4412` 幂等清 token 停止；`execute`/`handleCmd`/`DedupeStore`/`mediaSession`/`CommandTimeBudget` 与 V1/V2 ACK 形状全部保留。
+
+---
+
+## 7. Web（F08/F09）与 GitHub 更新模块契约摘要
+
+- Web：`web/index.html` 新增 `pairQrModeSelect`（默认 `legacy`）、`btnBrokerPairRefresh`、`pairQrModeHint`、`pairBrokerStatus`、`pairSecurityDegraded` 共 5 个新 DOM ID，基线 96 个旧 DOM ID 全部保留。`web/office.js` 默认 `legacy` 二维码 payload 与基线公式逐字节一致；`broker` 模式用 `x-api-token` POST B1 在闭包内存拼 V2 URI（ECC `M` 画码），`qrCacheKey` 纳入 `mode`、`pairingId`、`expiresAt`、`publicUrl`；通过 B2 `/api/pair/broker/inspect` 每 800ms 轮询展示 CREATED/AWAITING_DEVICE_CONFIRM/CONSUMED/REJECTED/EXPIRED/LOCKED/降级失败状态；终态与过期清除内存 secret 并隐藏二维码，绝不回退画 legacy 码代替失败的 broker 码；`secret` 零 `localStorage`、零 `sessionStorage`、零 `S.pairCode`、零 WS 广播、零 DOM innerHTML 明文。
+- GitHub 更新（追加需求）：`UpdateCheckerCore.kt`（零 `android.*`/`org.json`）负责 `normalizeRepo`（仅 `github.com` 或裸 `owner/repo`）、GitHub Releases API URL（`https://api.github.com/repos/<owner>/<repo>/releases?per_page=20`）、严格限深 64/限 4MB JSON 解析、SemVer 比较（过滤 draft/按开关过滤 prerelease、忽略 `+build`、支持 `v` 前缀）、发布页与 APK 下载 URL 白名单（`https://github.com` 发布页；`github.com`/`objects.githubusercontent.com`/`release-assets.githubusercontent.com`/`github-releases.githubusercontent.com` 且路径以 `.apk` 结尾的下载地址）与文件名消毒。`MainActivity` 设置存 `SharedPreferences("pf_update")`（`githubRepo`/`autoCheck`/`allowPrerelease`），下载走系统 `DownloadManager` 存 `Environment.DIRECTORY_DOWNLOADS` 由用户手动点击安装；`AndroidManifest.xml` 0 改动、不用 FileProvider。
+- 自动发版工作流 `.github/workflows/release-apk.yml`：推送 `v*` tag 或 `workflow_dispatch` 触发；对齐 CI 内 `versionName`/`versionCode` 到 tag SemVer → `testDebugUnitTest` 门禁 → `assembleDebug` → `gh release create` 上传 `phonefloat-<tag>.apk` 并生成更新日志（tag 含 `-` 自动标 `--prerelease`；已有 Release 用 `--clobber` 幂等覆盖同名资产）。
