@@ -247,12 +247,8 @@ class PhoneConnectionService : Service() {
         // 单调时钟预算：用 expiresAt - timestamp 的剩余时长换算本地 SystemClock 到期窗口，避免双端系统时钟偏差误判
         val expiresAt = msg.optLong("expiresAt", 0L)
         val timestamp = msg.optLong("timestamp", 0L)
-        val budgetMs: Long = when {
-            expiresAt > 0L && timestamp > 0L && expiresAt > timestamp -> (expiresAt - timestamp).coerceAtMost(60_000L)
-            expiresAt > 0L -> 4_000L
-            else -> -1L
-        }
-        if (budgetMs >= 0L && (SystemClock.elapsedRealtime() - receivedElapsed) > budgetMs) {
+        val budgetMs = CommandTimeBudget.resolveBudgetMs(expiresAt, timestamp)
+        if (CommandTimeBudget.isExpired(receivedElapsed, SystemClock.elapsedRealtime(), budgetMs)) {
             val sidRaw = msg.optString("sessionId", "")
             val sidOrNull: String? = if (sidRaw.isEmpty()) null else sidRaw
             val cidOrNull: String? = if (commandId.isEmpty()) null else commandId
@@ -273,7 +269,7 @@ class PhoneConnectionService : Service() {
             commandId = commandId,
             task = { finish ->
                 execute(webSocket, msg) { ok, detail, status ->
-                    finish(DedupeStore.Result(ok, detail, status))
+                    finish(DedupeCore.Result(ok, detail, status))
                 }
             },
             onResult = { result ->
