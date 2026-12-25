@@ -3,6 +3,7 @@ package com.phonefloat.remote
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,10 +11,12 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.Settings
 import android.text.InputType
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -65,6 +68,15 @@ class MainActivity : Activity() {
     private class BusinessPairException(val httpStatus: Int, val errorCode: String, messageText: String) : Exception(messageText)
 
     @Volatile private var pendingBrokerPair: PendingBrokerPair? = null
+
+    // —— GitHub 更新配置（独立 SharedPreferences "pf_update"，绝不改原 "pf" 4 键）——
+    private val updatePrefs by lazy { getSharedPreferences("pf_update", MODE_PRIVATE) }
+    private lateinit var updateRepoEt: EditText
+    private lateinit var autoCheckUpdatesCb: CheckBox
+    private lateinit var allowPrereleaseCb: CheckBox
+    private lateinit var updateStatusTv: TextView
+    @Volatile private var updateChecking = false
+    private var lastAvailableInfo: UpdateCheckResult.UpdateAvailable? = null
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
@@ -126,6 +138,37 @@ class MainActivity : Activity() {
         statusTv = label("", 12.5f, "#374151", top = 14)
         root.addView(statusTv)
 
+        // —— GitHub 版本更新区块 ——
+        root.addView(label("GitHub 版本更新（公开仓库 Release）", 15f, "#111827", top = 22))
+        root.addView(
+            label(
+                "默认官方公开仓库，也可填写你自己的公开仓库（owner/repo 或 https://github.com/owner/repo）。更新配置独立保存在 pf_update，不影响配对绑定。",
+                12f, "#6B7280", top = 4
+            )
+        )
+        updateRepoEt = input("owner/repo", updatePrefs.getString("githubRepo", UpdateCheckerCore.DEFAULT_REPO) ?: UpdateCheckerCore.DEFAULT_REPO).also {
+            it.inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        root.addView(updateRepoEt)
+        autoCheckUpdatesCb = CheckBox(this).apply {
+            text = "启动 App 时自动检查更新"
+            textSize = 13.5f
+            isChecked = updatePrefs.getBoolean("autoCheck", true)
+            setOnCheckedChangeListener { _, _ -> persistUpdateSettings() }
+        }
+        allowPrereleaseCb = CheckBox(this).apply {
+            text = "包含预发布版本（prerelease）"
+            textSize = 13.5f
+            isChecked = updatePrefs.getBoolean("allowPrerelease", false)
+            setOnCheckedChangeListener { _, _ -> persistUpdateSettings() }
+        }
+        root.addView(autoCheckUpdatesCb)
+        root.addView(allowPrereleaseCb)
+        root.addView(actionButton("检查更新", true, 8) { checkForUpdates(silent = false) })
+        root.addView(actionButton("打开 GitHub 发布页（手动查看/下载）", false, 8) { openReleasesPage() })
+        updateStatusTv = label("", 12.5f, "#374151", top = 8)
+        root.addView(updateStatusTv)
+
         root.addView(
             label(
                 "使用提示：\n" +
@@ -136,6 +179,169 @@ class MainActivity : Activity() {
                 12f, "#6B7280", top = 14
             )
         )
+
+        if (autoCheckUpdatesCb.isChecked) {
+            checkForUpdates(silent = true)
+        }
+    }
+
+    /* ---------------- GitHub 版本更新（独立模块，纯核心见 UpdateCheckerCore） ---------------- */
+
+    private fun persistUpdateSettings() {
+        val norm = UpdateCheckerCore.normalizeRepo(updateRepoEt.text.toString())
+        val e = updatePrefs.edit()
+            .putBoolean("autoCheck", autoCheckUpdatesCb.isChecked)
+            .putBoolean("allowPrerelease", allowPrereleaseCb.isChecked)
+        if (norm != null) e.putString("githubRepo", norm)
+        e.apply()
+    }
+
+    private fun currentAppVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.2.2"
+        } catch (e: Exception) {
+            "0.2.2"
+        }
+    }
+
+    private fun checkForUpdates(silent: Boolean) {
+        if (updateChecking) {
+            if (!silent) toast("正在检查更新，请稍候…")
+            return
+        }
+        val norm = UpdateCheckerCore.normalizeRepo(updateRepoEt.text.toString())
+        if (norm == null) {
+            updateStatusTv.text = "仓库格式不正确：请填 owner/repo 或 https://github.com/owner/repo（仅限 github.com 公开仓库）"
+            updateStatusTv.setTextColor(Color.parseColor("#B91C1C"))
+            if (!silent) toast("仓库地址格式不正确")
+            return
+        }
+        persistUpdateSettings()
+        updateChecking = true
+        if (!silent) {
+            updateStatusTv.text = "正在检查 GitHub Release（当前版本 ${currentAppVersionName()}）…"
+            updateStatusTv.setTextColor(Color.parseColor("#374151"))
+        }
+        val currentVer = currentAppVersionName()
+        val allowPre = allowPrereleaseCb.isChecked
+        val apiUrl = UpdateCheckerCore.buildReleasesApiUrl(norm)
+
+        Thread {
+            val result: UpdateCheckResult = try {
+                val req = Request.Builder()
+                    .url(apiUrl)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "PhoneFloat-Android-UpdateChecker")
+                    .build()
+                pairHttpClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    val text = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        UpdateCheckResult.Failure(UpdateCheckerCore.httpFailureMessage(code), code)
+                    } else {
+                        try {
+                            val list = UpdateCheckerCore.parseReleasesJson(text)
+                            UpdateCheckerCore.selectBestRelease(list, currentVer, allowPre, norm)
+                        } catch (e: Exception) {
+                            UpdateCheckResult.Failure("解析 GitHub 返回数据失败：" + (e.message ?: "格式错误").take(80), code)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                UpdateCheckResult.Failure("检查更新失败（网络异常）：${(e.message ?: "请检查网络连接").take(80)}", null)
+            }
+            runOnUiThread {
+                updateChecking = false
+                handleUpdateResult(result, norm)
+            }
+        }.start()
+    }
+
+    private fun handleUpdateResult(result: UpdateCheckResult, norm: String) {
+        when (result) {
+            is UpdateCheckResult.UpdateAvailable -> {
+                lastAvailableInfo = result
+                updateStatusTv.text = "发现新版本：${result.latestTag}（当前 ${result.currentVersion}）"
+                updateStatusTv.setTextColor(Color.parseColor("#0F766E"))
+                val notes = if (result.releaseNotes.length > 2500) result.releaseNotes.take(2500) + "\n\n……（更多内容请点「打开发布页」查看）" else result.releaseNotes
+                val apkLine = if (result.bestApk != null) "\n\n可用安装包：${result.bestApk.name}（将调用系统下载器下载，下载完成后请在通知栏点击手动安装）。\n首次安装可能需在系统设置中允许本应用「安装未知应用」，全过程由你本人确认。"
+                else "\n\n该 Release 暂未附带 .apk 资产，请点「打开发布页」手动下载。"
+                AlertDialog.Builder(this)
+                    .setTitle("发现新版本 ${result.latestTag}")
+                    .setMessage("更新日志：\n${notes.ifEmpty { "（未填写更新说明）" }}$apkLine")
+                    .setPositiveButton(if (result.bestApk != null) "下载 APK" else "打开发布页") { _, _ ->
+                        val apk = result.bestApk
+                        if (apk != null) downloadApkWithDownloadManager(apk, result.latestTag) else openSafeReleaseUrl(result.htmlUrl)
+                    }
+                    .setNeutralButton("打开发布页") { _, _ -> openSafeReleaseUrl(result.htmlUrl) }
+                    .setNegativeButton("稍后", null)
+                    .show()
+            }
+            is UpdateCheckResult.UpToDate -> {
+                updateStatusTv.text = "当前已是最新版本（当前 ${result.currentVersion}，仓库最新 ${result.latestTag}）"
+                updateStatusTv.setTextColor(Color.parseColor("#0F766E"))
+            }
+            is UpdateCheckResult.NoReleasesFound -> {
+                updateStatusTv.text = if (!result.allowPrerelease) {
+                    "仓库 ${result.normalizedRepo} 暂无正式版 Release。可勾选「包含预发布版本」，或在 GitHub 推送 v* 标签触发自动发版。"
+                } else {
+                    "仓库 ${result.normalizedRepo} 暂未发布任何 Release。可在 GitHub 打 v* 标签发布首版。"
+                }
+                updateStatusTv.setTextColor(Color.parseColor("#B45309"))
+            }
+            is UpdateCheckResult.Failure -> {
+                updateStatusTv.text = result.userMessage
+                updateStatusTv.setTextColor(Color.parseColor("#B91C1C"))
+            }
+        }
+    }
+
+    private fun openReleasesPage() {
+        val url = UpdateCheckerCore.buildReleasesPageUrl(updateRepoEt.text.toString())
+        if (url == null) {
+            toast("仓库地址格式不正确，无法打开发布页")
+            return
+        }
+        persistUpdateSettings()
+        openSafeReleaseUrl(url)
+    }
+
+    private fun openSafeReleaseUrl(url: String) {
+        if (!UpdateCheckerCore.isAllowedReleasePageUrl(url)) {
+            toast("出于安全考虑，拒绝打开非 github.com 的发布地址")
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            toast("未找到可打开网页的浏览器应用")
+        }
+    }
+
+    private fun downloadApkWithDownloadManager(asset: ApkAssetInfo, tag: String) {
+        if (!UpdateCheckerCore.isAllowedApkDownloadUrl(asset.downloadUrl)) {
+            toast("下载地址未通过安全域名校验，已拒绝下载")
+            return
+        }
+        val fileName = UpdateCheckerCore.sanitizeApkFileName(asset.name)
+        try {
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            val req = DownloadManager.Request(Uri.parse(asset.downloadUrl)).apply {
+                setTitle("PhoneFloat $tag 更新包")
+                setDescription("正在从 GitHub 下载 APK，完成后点击通知手动安装")
+                setMimeType("application/vnd.android.package-archive")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                setAllowedOverMetered(true)
+                setAllowedOverRoaming(true)
+            }
+            val downloadId = dm.enqueue(req)
+            updateStatusTv.text = "已开始系统下载（任务 #$downloadId）：下载完成后请在通知栏点击安装；若提示未知来源，请按系统提示授权。"
+            updateStatusTv.setTextColor(Color.parseColor("#0F766E"))
+            toast("已开始下载，请在通知栏查看进度")
+        } catch (e: Exception) {
+            toast("启动系统下载失败：${(e.message ?: "未知错误").take(60)}，请改用「打开 GitHub 发布页」手动下载")
+        }
     }
 
     override fun onResume() {

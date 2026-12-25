@@ -21,7 +21,7 @@ const check = (name, ok, extra = '') => {
 };
 
 const readKt = (name) => fs.readFileSync(path.join(KT_DIR, name), 'utf8');
-const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+const stripComments = (src) => src.replace(/("""[\s\S]*?"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\/\*[\s\S]*?\*\/|\/\/.*$/gm, (m, str) => (str ? str : ''));
 const sliceBetween = (src, startMarker, endMarker) => {
   const i = src.indexOf(startMarker);
   if (i < 0) return '';
@@ -30,7 +30,7 @@ const sliceBetween = (src, startMarker, endMarker) => {
 };
 
 // 1. 纯逻辑类零 android.*/org.json 依赖（真实可跑本地 JVM 单测）
-for (const f of ['BrokerPairCrypto.kt', 'BrokerPairPayload.kt', 'RelayAuthSession.kt']) {
+for (const f of ['BrokerPairCrypto.kt', 'BrokerPairPayload.kt', 'RelayAuthSession.kt', 'UpdateCheckerCore.kt']) {
   const raw = readKt(f);
   check(`${f} 纯逻辑源码零 import android.* / org.json`, !/import\s+android\./.test(raw) && !/import\s+org\.json/.test(raw));
 }
@@ -183,6 +183,24 @@ for (const rel of [
   check('F15 package.json 根 0 dependencies / 0 devDependencies，且新增 Node 测试全部纳入 test 与 test:all',
     !pkg.dependencies && !pkg.devDependencies
     && ['tools/broker-http-test.mjs', 'tools/broker-qr-ui-test.mjs', 'tools/android-wiring-static-test.mjs'].every((f) => t.includes(f) && ta.includes(f)));
+}
+
+// 9. GitHub 更新模块独立隔离约束
+{
+  const mRaw = readKt('MainActivity.kt');
+  const m = stripComments(mRaw);
+  const dlSlice = sliceBetween(m, 'private fun downloadApkWithDownloadManager(', 'override fun onResume()');
+  const checkSlice = sliceBetween(m, 'private fun checkForUpdates(', 'private fun openReleasesPage()');
+  const updateSources = stripComments(readKt('UpdateCheckerCore.kt'));
+  check('GitHub 更新模块：配置独立存 "pf_update" 且更新函数切片绝不调用原 prefs.edit()，使用 DownloadManager 且零 FileProvider、零 Manifest 权限新增',
+    m.includes('getSharedPreferences("pf_update", MODE_PRIVATE)')
+    && !dlSlice.includes('prefs.edit()') && !checkSlice.includes('prefs.edit()')
+    && dlSlice.includes('DownloadManager') && !mRaw.includes('FileProvider')
+    && fs.readFileSync(path.join(ROOT, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8').indexOf('REQUEST_INSTALL_PACKAGES') === -1);
+  check('GitHub 更新核心：API 固定 api.github.com https、下载 URL 仅白名单 github.com / *.githubusercontent.com 且 .apk 结尾、DEFAULT_REPO 指向公开仓库命名空间',
+    updateSources.includes('"https://api.github.com/repos/$norm/releases?per_page=20"')
+    && updateSources.includes('APK_HOSTS') && updateSources.includes('objects.githubusercontent.com')
+    && /const val DEFAULT_REPO: String = "kaixinzhang349-rgb\/[A-Za-z0-9._-]+"/.test(updateSources));
 }
 
 console.log(`\n${checks.filter(Boolean).length}/${checks.length} 项通过`);
