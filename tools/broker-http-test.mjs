@@ -3,7 +3,8 @@
  * broker-http-test.mjs — AP-6a 阶段 3 控制器路由、WAL 撤销闭环、限速、R1/信封契约与 R-REV-1～R-REV-7 集成测试
  *
  * 全程约束：
- *  - 仅绑定 127.0.0.1 与 OS 随机端口（port:0；子进程复用 listen(0) 后释放的预留回环端口）；
+ *  - 常规用例仅绑定 127.0.0.1 与 OS 随机端口（port:0；子进程复用 listen(0) 后释放的预留回环端口）；
+ *    用户批准的 RFC1918 私网直连专项（4B/5B）额外绑定本机真实 RFC1918 网卡 IP 与 OS 随机端口（port:0），验证非回环内核 socket 拓扑；
  *  - 临时 DATA_DIR（位于 os.tmpdir()），测试专用临时密钥与 token，绝不触碰正式 config / Token / 手机 / adb；
  *  - R-REV-7 通过真实 spawn 独立 OS Node 子进程验证重启恢复，绝不用同进程 new 对象冒充重启；
  *  - 每个失败分支均断言精确键集合，测试结束做文件级明文泄露扫描并清理所有子进程与临时目录。
@@ -20,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSharedController, validateRelayUrlForClient, createInternalBrokerRpcVerifyAuth, resolveBrokerRateLimitIp } from '../src/shared-controller.mjs';
 import { createRateGuard } from '../src/broker-rate-guard.mjs';
 import { createRelayServer } from '../relay/relay-server.mjs';
+import { isPrivateLanIPv4 } from '../src/connection-manager.mjs';
 import { makeClient } from '../src/ws-codec.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -92,11 +94,11 @@ async function httpJson(method, url, body = undefined, headers = {}, rawBody = u
 }
 
 /** 裸 HTTP WS 升级请求（支持自定义 Authorization 头并读取真实 HTTP 拒绝状态码；101 也返回 101） */
-function wsUpgradeStatus(port, pathStr, extraHeaders = {}) {
+function wsUpgradeStatus(port, pathStr, extraHeaders = {}, targetHost = '127.0.0.1') {
   return new Promise((resolve) => {
     let done = false;
     const req = http.request({
-      host: '127.0.0.1', port, path: pathStr,
+      host: targetHost, port, path: pathStr,
       headers: {
         Connection: 'Upgrade',
         Upgrade: 'websocket',
@@ -116,6 +118,45 @@ function wsUpgradeStatus(port, pathStr, extraHeaders = {}) {
     req.on('error', () => finish(0));
     req.setTimeout(3000, () => finish(0));
     req.end();
+  });
+}
+
+function pickLocalRfc1918Ipv4() {
+  const ips = [];
+  try {
+    for (const list of Object.values(os.networkInterfaces() || {})) {
+      for (const ni of list || []) {
+        const fam = typeof ni.family === 'string' ? ni.family : (ni.family === 4 ? 'IPv4' : '');
+        if (fam !== 'IPv4' || ni.internal || typeof ni.address !== 'string') continue;
+        if (isPrivateLanIPv4(ni.address)) ips.push(ni.address);
+      }
+    }
+  } catch { /* ignore */ }
+  ips.sort((a, b) => (a.startsWith('192.168.') ? 0 : 1) - (b.startsWith('192.168.') ? 0 : 1) || a.localeCompare(b, undefined, { numeric: true }));
+  return ips[0] || '';
+}
+
+/** 真实 WebSocket 客户端连接非回环地址并等待 welcome 帧（证明完整 WS 收发而不仅是 HTTP 状态码） */
+function connectWsWelcome(wsUrl, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ws = new WebSocket(wsUrl);
+    const finish = (err, msg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch { /* ignore */ }
+      if (err) reject(err); else resolve(msg);
+    };
+    const timer = setTimeout(() => finish(new Error('WS welcome 超时：' + wsUrl.split('?')[0])), timeoutMs);
+    ws.addEventListener('message', (ev) => {
+      try {
+        const m = JSON.parse(String(ev.data));
+        if (m && m.type === 'welcome') finish(null, m);
+      } catch { /* ignore */ }
+    });
+    ws.addEventListener('error', () => finish(new Error('WS error：' + wsUrl.split('?')[0])));
+    ws.addEventListener('close', (ev) => { if (!settled) finish(new Error('WS 提前关闭 code=' + ev.code)); });
   });
 }
 
@@ -287,10 +328,11 @@ async function startBrokerEnv(opts = {}) {
     closers.push(() => relay.close());
     relayUrl = `ws://127.0.0.1:${relay.port}/relay`;
   }
+  const bindHost = opts.host || '127.0.0.1';
   app = createSharedController({
     dataDir: dir,
     pairCodeEnv: opts.pairCodeEnv || '',
-    host: '127.0.0.1',
+    host: bindHost,
     port: 0,
     deviceHost: opts.deviceHost || '',
     devicePort: 0,
@@ -310,8 +352,8 @@ async function startBrokerEnv(opts = {}) {
     app, relay, dir,
     port: bound.port,
     devicePort: bound.devicePort,
-    base: `http://127.0.0.1:${bound.port}`,
-    deviceBase: bound.devicePort !== null ? `http://127.0.0.1:${bound.devicePort}` : null,
+    base: `http://${bindHost}:${bound.port}`,
+    deviceBase: bound.devicePort !== null ? `http://${opts.deviceHost}:${bound.devicePort}` : null,
     relayUrl: opts.relayPublicUrl || relayUrl,
     apiToken: app.configStore.data.apiToken,
   };
@@ -545,6 +587,38 @@ async function main() {
       [p1F, p2F, r1F].every((r) => r.status === 403 && isFail3(r, 'HTTPS_REQUIRED')));
   }
 
+  /* ================= 4B. 用户批准的 RFC1918 私网直连明文门禁（公网/代理转发仍硬拒） ================= */
+  {
+    const env = await startBrokerEnv({ brokerHttpEnabled: true, trustProxy: true, tag: 'lan-gate-pure' });
+    const app = env.app;
+    const lanReq = (remote, local, headers = {}) => ({ socket: { remoteAddress: remote, localAddress: local, encrypted: false }, headers });
+    const okCases = [
+      lanReq('192.168.10.20', '192.168.10.6'),
+      lanReq('10.1.2.3', '10.1.2.1'),
+      lanReq('172.16.0.9', '172.31.255.1'),
+      lanReq('::ffff:192.168.1.50', '::ffff:192.168.1.6'),
+    ].every((r) => app.isPairHttpTransportAllowed(r) === true);
+    const badCases = [
+      lanReq('8.8.8.8', '192.168.10.6'),                    // 公网来源
+      lanReq('100.64.1.5', '192.168.10.6'),                 // CGNAT 非 RFC1918
+      lanReq('169.254.1.5', '192.168.10.6'),                // 链路本地 APIPA
+      lanReq('172.32.1.5', '192.168.10.6'),                 // 超出 172.16-31
+      lanReq('192.168.001.50', '192.168.10.6'),             // 前导零变形
+      lanReq('192.168.10.20', '8.8.8.8'),                   // 本机目的为公网地址（NAT 回流）
+      lanReq('192.168.10.20', '169.254.10.6'),              // 本机目的为链路本地
+      lanReq('192.168.10.20', '127.0.0.1'),                 // 本机目的为回环（非私网网卡直连）
+      lanReq('127.0.0.1', '192.168.10.6', { 'x-forwarded-proto': 'http' }), // 回环带 xfp:http 不被私网规则兜底
+      lanReq('192.168.10.20', '192.168.10.6', { 'x-forwarded-proto': 'https' }), // 私网对端伪造 xfp 拒绝
+      lanReq('192.168.10.20', '192.168.10.6', { 'x-forwarded-proto': 'http' }),  // 反代 xfp 拒绝
+      lanReq('192.168.10.20', '192.168.10.6', { 'x-forwarded-for': '8.8.8.8' }),
+      lanReq('192.168.10.20', '192.168.10.6', { 'x-real-ip': '8.8.8.8' }),
+      lanReq('192.168.10.20', '192.168.10.6', { Forwarded: 'for=8.8.8.8' }),
+    ].every((r) => app.isPairHttpTransportAllowed(r) === false);
+    check('私网直连门禁纯判定：仅放行 RFC1918 源→RFC1918 目的的无转发头直连；公网/CGNAT/APIPA/目的公网/代理转发/私网伪造 xfp/回环 xfp:http 全拒',
+      okCases && badCases && app.isTransportSecureForBroker(lanReq('192.168.10.20', '192.168.10.6')) === false
+      && app.isTransportSecureForBroker(lanReq('127.0.0.1', '127.0.0.1')) === true);
+  }
+
   /* ================= 5. D-07 设备面双监听白名单与 P1/P2/R1 条件放行 ================= */
   {
     const onEnv = await startBrokerEnv({ brokerHttpEnabled: true, deviceHost: '127.0.0.1', relayPublicUrl: 'ws://127.0.0.1:18090/relay', pairCodeEnv: '135790' });
@@ -564,6 +638,79 @@ async function main() {
     const offP1 = await httpJson('POST', offEnv.deviceBase + '/api/pair/broker/begin', {});
     const offR1 = await httpJson('POST', offEnv.deviceBase + '/api/relay-ticket', {});
     check('D-07 双监听（brokerHttpEnabled=false）：devicePort 上 P1/R1 仍被白名单 403 拒绝', offP1.status === 403 && offR1.status === 403);
+  }
+
+  /* ================= 5B. 真实非回环私网 socket 端到端配对与连接（本机 RFC1918 网卡 IP + port:0） ================= */
+  {
+    const lanIp = pickLocalRfc1918Ipv4();
+    check('私网直连真实拓扑前置：本机存在非回环 RFC1918 网卡 IPv4 可绑定真实内核 socket', Boolean(lanIp), 'lanIp=' + (lanIp || 'none'));
+    if (lanIp) {
+      // A. 管理面直接绑定局域网单 IP（用户 Wi-Fi 模式 HOST=192.168.x.x）：B1/P1/P2/V1//device 全链路在非回环 HTTP 上打通
+      const pcA = String(200000 + (crypto.randomBytes(2).readUInt16BE(0) % 700000)).slice(0, 6);
+      const envA = await startBrokerEnv({ host: lanIp, brokerHttpEnabled: true, trustProxy: true, pairCodeEnv: pcA, tag: 'lan-mgmt-real' });
+      const lanBase = `http://${lanIp}:${envA.port}`;
+      const hLan = await httpJson('GET', lanBase + '/health');
+      const htmlLan = await httpJson('GET', lanBase + '/connect.html');
+      check('真实非回环 socket（HOST=私网单 IP）：管理面 /health 与 /connect.html 局域网可达且非回环端口监听正确',
+        hLan.status === 200 && hLan.body && hLan.body.ok === true && htmlLan.status === 200 && htmlLan.text.includes('connect.js'),
+        'lanBase=' + lanBase);
+
+      // pairEnvelopeHttp 内部依次跑 B1(create) → P1(begin) → P2(confirm) → ECDH 解密信封，全部经非回环 HTTP 完成
+      const v2Lan = await pairEnvelopeHttp(lanBase, envA.apiToken, '私网V2真socket机');
+      const v2Welcome = await connectWsWelcome(`ws://${lanIp}:${envA.port}/device?token=` + encodeURIComponent(v2Lan.token));
+      check('真实非回环 socket V2 端到端：私网 HTTP 下 B1+P1+P2 200、ECDH 信封解出 pfd_ token、ws://私网IP/device 握手成功并收到匹配 welcome',
+        v2Lan.p1.status === 200 && v2Lan.p2.status === 200 && isExactKeys(v2Lan.p2.body, P2_EIGHT_KEYS)
+        && v2Lan.token.startsWith('pfd_') && v2Welcome.deviceId === v2Lan.deviceId,
+        'device=' + v2Lan.deviceId);
+
+      // 即使 trustProxy=true，非回环明文携带任何代理/转发头仍一律 403 固定 3 键 HTTPS_REQUIRED（防反代转发/伪造头绕过）
+      const xfpHttps = await httpJson('POST', lanBase + '/api/pair/broker/begin', { pairingId: 'x' }, { 'x-forwarded-proto': 'https' });
+      const xfpHttp = await httpJson('POST', lanBase + '/api/pair/broker/begin', { pairingId: 'x' }, { 'x-forwarded-proto': 'http' });
+      const xffPub = await httpJson('POST', lanBase + '/api/pair/broker/confirm', { pairingId: 'x' }, { 'x-forwarded-for': '8.8.8.8' });
+      const xriPub = await httpJson('POST', lanBase + '/api/relay-ticket', {}, { 'x-real-ip': '8.8.8.8', Authorization: 'Bearer ' + v2Lan.token });
+      const xffB1 = await httpJson('POST', lanBase + '/api/pair/broker/create', {}, { 'x-api-token': envA.apiToken, 'x-forwarded-for': '8.8.8.8' });
+      check('真实非回环 socket 防伪：私网来源带 x-forwarded-proto/x-forwarded-for/x-real-ip 时 B1/P1/P2/R1 传输门禁全部返回 403 固定 3 键 HTTPS_REQUIRED',
+        isFail3(xfpHttps, 'HTTPS_REQUIRED') && isFail3(xfpHttp, 'HTTPS_REQUIRED')
+        && isFail3(xffPub, 'HTTPS_REQUIRED') && isFail3(xriPub, 'HTTPS_REQUIRED') && isFail3(xffB1, 'HTTPS_REQUIRED'));
+
+      // R1 在私网直连上能穿过传输门禁到达业务层（未配置 relayPublicUrl 时返回 503 RELAY_NOT_CONFIGURED 而非 403 HTTPS_REQUIRED）
+      const r1LanBiz = await httpJson('POST', lanBase + '/api/relay-ticket', {}, { Authorization: 'Bearer ' + v2Lan.token });
+      const legLan = await pairLegacy6(lanBase, pcA, '私网V1真socket机');
+      const legUpgrade = await wsUpgradeStatus(envA.port, '/device', { Authorization: 'Bearer ' + legLan.token }, lanIp);
+      check('真实非回环 socket：R1 私网直连穿透传输层（503 RELAY_NOT_CONFIGURED 非 403）、V1 /api/pair 正常签发与 /device Bearer 升级 101',
+        r1LanBiz.status === 503 && isFail3(r1LanBiz, 'RELAY_NOT_CONFIGURED') && legLan.token.startsWith('pfd_') && legUpgrade === 101);
+
+      // B. D-07 分离平面：HOST=127.0.0.1 管理面 + DEVICE_HOST=lanIp 设备面（推荐安全拓扑）
+      const envB = await startBrokerEnv({ host: '127.0.0.1', deviceHost: lanIp, brokerHttpEnabled: true, pairCodeEnv: '864209', tag: 'lan-devplane' });
+      const devLanBase = `http://${lanIp}:${envB.devicePort}`;
+      const devHealth = await httpJson('GET', devLanBase + '/health');
+      const devGuide = await httpJson('GET', devLanBase + '/connect.html');
+      const devB1 = await httpJson('POST', devLanBase + '/api/pair/broker/create', {}, { 'x-api-token': envB.apiToken });
+
+      const b1Loop = await httpJson('POST', envB.base + '/api/pair/broker/create', { deviceNameHint: 'D07私网分离机' }, { 'x-api-token': envB.apiToken });
+      trackSecret(b1Loop.body && b1Loop.body.secret);
+      const ecdhB = crypto.createECDH('prime256v1'); ecdhB.generateKeys();
+      const nonceB = crypto.randomBytes(32).toString('base64url');
+      trackSecret(nonceB);
+      const p1B = await httpJson('POST', devLanBase + '/api/pair/broker/begin', {
+        pairingId: b1Loop.body.pairingId, secret: b1Loop.body.secret, deviceNonce: nonceB,
+        clientPubKey: ecdhB.getPublicKey().toString('base64url'), deviceName: 'D07私网分离机', model: 'LanTest', platform: 'android',
+      });
+      const p2B = await httpJson('POST', devLanBase + '/api/pair/broker/confirm', {
+        pairingId: b1Loop.body.pairingId, secret: b1Loop.body.secret, deviceNonce: nonceB, approved: true,
+      });
+      const tokenB = p2B.body && p2B.body.tokenEnvelope
+        ? decryptEnvelopeNode(p2B.body.tokenEnvelope, ecdhB.getPrivateKey('hex'), b1Loop.body.pairingId, nonceB) : '';
+      trackSecret(tokenB);
+      const welcomeB = tokenB.startsWith('pfd_') ? await connectWsWelcome(`ws://${lanIp}:${envB.devicePort}/device?token=` + encodeURIComponent(tokenB)) : null;
+      const devOnline = envB.app.publicState().devices.some((d) => d.id === (p2B.body && p2B.body.deviceId) && d.online);
+
+      check('真实非回环 socket D-07 分离平面：回环 B1 创建 + 私网 devicePort 完成 P1/P2/解密/WS 上线，同时设备面 /connect.html 与 B1 仍被白名单 403（证明引导页只能在管理口）',
+        devHealth.status === 200 && devHealth.body && devHealth.body.ok === true
+        && devGuide.status === 403 && devB1.status === 403 && devB1.body && devB1.body.errorCode === undefined
+        && b1Loop.status === 200 && p1B.status === 200 && p2B.status === 200 && isExactKeys(p2B.body, P2_EIGHT_KEYS)
+        && tokenB.startsWith('pfd_') && Boolean(welcomeB && welcomeB.deviceId === p2B.body.deviceId) && devOnline);
+    }
   }
 
   /* ================= 6. controllerId 持久化、36 字符、落盘失败拒启动 ================= */

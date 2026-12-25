@@ -18,7 +18,7 @@ import { createStateManager } from './state-manager.mjs';
 import { createMockBackend } from './mock-backend.mjs';
 import { createAdbBackend } from './adb-backend.mjs';
 import { createDeviceBackend } from './device-backend.mjs';
-import { createConnectionManager, isLoopbackAddress } from './connection-manager.mjs';
+import { createConnectionManager, isLoopbackAddress, isPrivateLanIPv4 } from './connection-manager.mjs';
 import { createCommandManager } from './command-manager.mjs';
 import { createSceneProfileManager } from './scene-profile-manager.mjs';
 import { createActionEngine } from './action-engine.mjs';
@@ -537,7 +537,7 @@ export function createSharedController(options = {}) {
     return localControllerId;
   }
 
-  /** 非回环传输安全判定（§一.4）：直接 TLS 或本机回环直连（带 x-forwarded-proto 时仅 trustProxy=true 且精确 https） */
+  /** 非回环传输安全判定（§一.4 原严格契约不变）：直接 TLS 或本机回环直连（带 x-forwarded-proto 时仅 trustProxy=true 且精确 https） */
   function isTransportSecureForBroker(req) {
     if (req && req.socket && req.socket.encrypted === true) return true;
     const remote = req && req.socket ? req.socket.remoteAddress : '';
@@ -549,6 +549,47 @@ export function createSharedController(options = {}) {
       return v.trim().toLowerCase() === 'https';
     }
     return true;
+  }
+
+  /** 仅用于地址类别判定的 IPv4-mapped IPv6 规范化（如 Linux 双栈 socket 的 ::ffff:192.168.1.5 → 192.168.1.5） */
+  function normalizeSocketIpv4(addr) {
+    const s = String(addr || '').trim();
+    return s.toLowerCase().startsWith('::ffff:') ? s.slice(7) : s;
+  }
+
+  function getHeaderCaseInsensitive(headers, name) {
+    if (!headers || typeof headers !== 'object') return undefined;
+    const lower = String(name).toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(headers, lower)) return headers[lower];
+    for (const k of Object.keys(headers)) if (k.toLowerCase() === lower) return headers[k];
+    return undefined;
+  }
+
+  /**
+   * 用户 2026-12-25 批准的「RFC1918 私网明文受控放开」对应的服务端精确直连判定（B 类契约修正，独立门禁函数，不改动 isTransportSecureForBroker 原语义）：
+   * 必须同时满足：
+   *  1) 非 TLS socket（TLS 由 isTransportSecureForBroker 处理）；
+   *  2) socket.remoteAddress（TCP 对端源 IP）与 socket.localAddress（本机接收该连接的目的 IP）均为严格 RFC1918 IPv4（10/8、172.16/12、192.168/16）——
+   *     排除回环（防绕过 loopback x-forwarded-proto 规则）、CGNAT 100.64/10、169.254 链路本地、公网 IP，以及经 NAT 回流到达本机公网地址的连接；
+   *  3) 不携带任何代理/转发头（x-forwarded-proto / x-forwarded-for / x-real-ip / forwarded）——
+   *     防止局域网内的反向代理把公网或跨网段明文流量转发进来时被误判为「私网直连明文」。
+   */
+  function isDirectPrivateLanCleartext(req) {
+    const sock = req && req.socket;
+    if (!sock || sock.encrypted === true) return false;
+    const remote = normalizeSocketIpv4(sock.remoteAddress);
+    const local = normalizeSocketIpv4(sock.localAddress);
+    if (!isPrivateLanIPv4(remote) || !isPrivateLanIPv4(local)) return false;
+    const fwdNames = ['x-forwarded-proto', 'x-forwarded-for', 'x-real-ip', 'forwarded'];
+    for (const name of fwdNames) {
+      if (getHeaderCaseInsensitive(req.headers, name) !== undefined) return false;
+    }
+    return true;
+  }
+
+  /** B1/P1/P2/R1 传输门禁：原严格 HTTPS/回环判定，或用户已批准且带上述严格直连约束的 RFC1918 私网明文 */
+  function isPairHttpTransportAllowed(req) {
+    return isTransportSecureForBroker(req) || isDirectPrivateLanCleartext(req);
   }
 
   function getConfiguredRelayPublicUrl() {
@@ -1393,8 +1434,9 @@ export function createSharedController(options = {}) {
   }
 
   async function handleBrokerBeginHttp(req, res) {
-    if (!isTransportSecureForBroker(req)) {
-      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS'); return;
+    if (!isPairHttpTransportAllowed(req)) {
+      try { req.resume(); } catch { /* ignore */ }
+      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS（受信 RFC1918 私网直连明文除外）'); return;
     }
     const ipKey = clientIpKey(req);
     const rl = brokerHttpIpGuard.peek(ipKey);
@@ -1432,8 +1474,9 @@ export function createSharedController(options = {}) {
   }
 
   async function handleBrokerConfirmHttp(req, res) {
-    if (!isTransportSecureForBroker(req)) {
-      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS'); return;
+    if (!isPairHttpTransportAllowed(req)) {
+      try { req.resume(); } catch { /* ignore */ }
+      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS（受信 RFC1918 私网直连明文除外）'); return;
     }
     const ipKey = clientIpKey(req);
     const rl = brokerHttpIpGuard.peek(ipKey);
@@ -1478,8 +1521,9 @@ export function createSharedController(options = {}) {
 
   /** R1 换票：固定十步顺序（先验 URL 后签票；成功固定 6 键含 ok，失败固定 3 键；绝不引用 relayLocalUrl） */
   async function handleRelayTicketHttp(req, res) {
-    if (!isTransportSecureForBroker(req)) {
-      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS'); return;
+    if (!isPairHttpTransportAllowed(req)) {
+      try { req.resume(); } catch { /* ignore */ }
+      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS（受信 RFC1918 私网直连明文除外）'); return;
     }
     const ipKey = clientIpKey(req);
     // 第 3 步：未认证 IP 失败桶只读预检（peek 不计数；仅认证失败用 check(ipKey, true) 记账）
@@ -1546,7 +1590,7 @@ export function createSharedController(options = {}) {
     const pathname = url.pathname;
 
     try {
-      // D-07：设备面监听硬白名单；brokerHttpEnabled=true 时仅条件放行 P1/P2/R1（各自内部先过传输门禁与限速）
+      // D-07：设备面监听硬白名单；brokerHttpEnabled=true 时仅条件放行 P1/P2/R1（各自内部先过传输门禁与限速；传输门禁含用户批准的受信 RFC1918 私网直连明文例外）
       if (plane === 'device') {
         if (pathname === '/health' && req.method === 'GET') { json(res, 200, { ok: true }); return; }
         if (pathname === '/api/pair' && req.method === 'POST') { await handlePairHttp(req, res); return; }
@@ -1611,8 +1655,8 @@ export function createSharedController(options = {}) {
         }
 
         if (brokerHttpEnabled && req.method === 'POST' && pathname === '/api/pair/broker/create') {
-          if (!isTransportSecureForBroker(req)) {
-            jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环管理配对必须使用 HTTPS'); return;
+          if (!isPairHttpTransportAllowed(req)) {
+            jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环管理配对必须使用 HTTPS（受信 RFC1918 私网直连管理访问除外）'); return;
           }
           if (securityDegraded) {
             jsonFail3(res, 503, 'DEGRADED_MODE', '控制器处于存储降级保护状态，暂停新配对'); return;
@@ -2163,6 +2207,8 @@ export function createSharedController(options = {}) {
     retryPendingRevocationsNow,
     getRevocationDiagnostics,
     isTransportSecureForBroker,
+    isDirectPrivateLanCleartext,
+    isPairHttpTransportAllowed,
     get relayClient() { return relayClient; },
     get localControllerId() { return localControllerId; },
     get internalRpcPort() { return internalRpcPort; },

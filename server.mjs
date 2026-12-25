@@ -79,9 +79,9 @@ async function main() {
   console.log(`  当前后端   : ${controller.connectionManager.getStatusSnapshot().mode === 'adb' ? 'ADB 真机控制' : '演示模式（等手机联网接入）'}`);
   console.log(`  配对码     : ${controller.publicState().pairCode}${pairCodeEnv ? '（来自 PAIR_CODE，固定可用）' : '（10 分钟内有效）'}`);
   console.log(`  数据文件   : ${controller.configStore.configFile}`);
-  if (bound.devicePort !== null) console.log(`  设备面端口 : ${deviceHost}:${bound.devicePort}（仅 /api/pair 与 /device）`);
+  if (bound.devicePort !== null) console.log(`  设备面端口 : ${deviceHost}:${bound.devicePort}（仅 /health、/api/pair、/device${brokerHttpEnabled ? ' 与 P1/P2/R1' : ''}）`);
   console.log('  公网边界   : 严禁反代 / 或 /ws；公网只放行 POST /api/pair 与 /device');
-  if (brokerHttpEnabled) console.log('  Broker HTTP: 已开启（仅回环或 HTTPS/受信反代 HTTPS 可用，非回环明文一律拒绝）');
+  if (brokerHttpEnabled) console.log('  Broker HTTP: 已开启（回环/HTTPS 及受信 RFC1918 私网直连可用；公网/非私网或带代理转发头的明文一律拒绝）');
   if (relayEnabled) console.log('  Relay 出站 : 已开启（仅电脑侧 relayLocalUrl，手机侧 R1 仅下发 relayPublicUrl）');
   console.log('');
 
