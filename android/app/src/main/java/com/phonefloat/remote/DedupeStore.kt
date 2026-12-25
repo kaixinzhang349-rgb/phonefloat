@@ -48,13 +48,15 @@ class DedupeStore(
                 val key = obj.optString("commandId", "")
                 if (key.isEmpty()) continue
                 val ok = obj.optBoolean("ok", false)
+                val errRaw = if (obj.isNull("errorCode")) "" else obj.optString("errorCode", "")
                 items.add(
                     DedupeCore.StoredEntry(
                         commandId = key,
                         result = DedupeCore.Result(
                             ok = ok,
                             detail = obj.optString("detail", ""),
-                            executionStatus = obj.optString("executionStatus", if (ok) "EXECUTED" else "FAILED")
+                            executionStatus = obj.optString("executionStatus", if (ok) "EXECUTED" else "FAILED"),
+                            errorCode = if (errRaw.isEmpty()) null else errRaw
                         ),
                         savedWallMs = obj.optLong("savedWallMs", 0L)
                     )
@@ -77,6 +79,7 @@ class DedupeStore(
                         .put("ok", entry.result.ok)
                         .put("detail", entry.result.detail.take(300))
                         .put("executionStatus", entry.result.executionStatus)
+                        .put("errorCode", entry.result.errorCode ?: JSONObject.NULL)
                         .put("savedWallMs", entry.savedWallMs)
                 )
             }

@@ -100,6 +100,7 @@ export function createSharedController(options = {}) {
     executeMacroSequence: (macroId) => executeMacroSequence(macroId),
     getMacros: () => configStore.data.macros || [],
     getSceneById: (sceneId) => sceneProfileManager.getSceneById(sceneId),
+    resolveRouteInfo: (targetDeviceId) => connectionManager.resolveRoute(targetDeviceId),
     audit: (kind, detail) => { void auditLog.log(kind, detail); },
   });
 

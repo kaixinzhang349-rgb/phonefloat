@@ -18,6 +18,16 @@ function coordOr(v, def) {
   return Number.isFinite(n) ? clamp(n, 0, 1) : def;
 }
 
+function mediaParams(actionId, params = {}) {
+  const out = {};
+  if (actionId === 'MEDIA_SEEK_FORWARD' || actionId === 'MEDIA_SEEK_BACKWARD') {
+    out.seconds = [10, 15, 30, 45, 60].includes(Number(params.seconds)) ? Number(params.seconds) : 15;
+  }
+  const pkg = String(params.packageName == null ? '' : params.packageName).trim();
+  if (/^[A-Za-z0-9_][A-Za-z0-9_.]{1,99}$/.test(pkg)) out.packageName = pkg;
+  return out;
+}
+
 function mapV1(actionId, params = {}) {
   switch (actionId) {
     case 'SWIPE_UP': return ['swipe', { dir: 'up' }];
@@ -29,6 +39,9 @@ function mapV1(actionId, params = {}) {
     case 'VOLUME_DOWN': return ['volume', { delta: -1 }];
     case 'VOLUME_MUTE': return ['mute', {}];
     case 'TAP': return ['tap', { x: coordOr(params.x, 0.5), y: coordOr(params.y, 0.45) }];
+    case 'MEDIA_PLAY_PAUSE': case 'MEDIA_PREVIOUS': case 'MEDIA_NEXT':
+    case 'MEDIA_SEEK_FORWARD': case 'MEDIA_SEEK_BACKWARD':
+      return [actionId, mediaParams(actionId, params)];
     default: return null;
   }
 }
@@ -38,6 +51,7 @@ export function createActionEngine({
   executeMacroSequence = null,
   getMacros = () => [],
   getSceneById = () => null,
+  resolveRouteInfo = null,
   audit = () => {},
 } = {}) {
   if (typeof executeV1 !== 'function') throw new Error('ActionEngine 需要 executeV1 底层执行函数');
@@ -162,6 +176,41 @@ export function createActionEngine({
           detail: '动作序列执行异常：' + (e && e.message ? e.message : String(e)),
           extra: { commandId: crypto.randomUUID(), implemented: true },
         }));
+      }
+    }
+
+    // U3 媒体会话前置门禁：Mock / ADB 绝不假成功或降级；未声明 mediaSession 能力的旧客户端零下发返回 UNSUPPORTED。
+    // 已声明 mediaSession 能力的新客户端才下发到手机，由手机实时返回 PERMISSION_REQUIRED / NO_ACTIVE_SESSION 等权威结果。
+    if (def.category === 'media' && typeof resolveRouteInfo === 'function') {
+      let route = null;
+      try { route = resolveRouteInfo(targetDeviceId); } catch { route = null; }
+      if (route && route.kind === 'mock') {
+        audit('action.unsupported_mock_media', `${actionId}`);
+        return finalize(meta, failureResult({
+          code: 'UNSUPPORTED',
+          executionStatus: 'FAILED',
+          detail: '演示 Mock 不模拟媒体会话控制（避免把模拟结果伪装成媒体控制成功），未向手机发送任何指令、未降级点屏',
+          extra: { commandId: crypto.randomUUID(), unsupported: true, implemented: true, simulated: true, mediaSessionVerification: 'code-only-not-device-verified' },
+        }));
+      }
+      if (route && route.kind === 'adb') {
+        return finalize(meta, failureResult({
+          code: 'UNSUPPORTED',
+          executionStatus: 'FAILED',
+          detail: 'ADB 后端未接入 MediaSession 媒体会话控制（未降级点屏或注入媒体键），未执行',
+          extra: { commandId: crypto.randomUUID(), unsupported: true, implemented: true },
+        }));
+      }
+      if (route && route.kind === 'device' && route.client) {
+        const caps = Array.isArray(route.client.capabilities) ? route.client.capabilities : [];
+        if (!caps.includes('mediaSession')) {
+          return finalize(meta, failureResult({
+            code: 'UNSUPPORTED',
+            executionStatus: 'FAILED',
+            detail: '目标手机客户端未声明 mediaSession 能力（旧版客户端不支持媒体会话），未下发指令、未降级点屏',
+            extra: { commandId: crypto.randomUUID(), unsupported: true, implemented: true },
+          }));
+        }
       }
     }
 

@@ -168,7 +168,8 @@ async function main() {
   check('场景「暂停/继续（安全点按）」下发 tap(0.5,0.45) 给手机（无障碍点按而非媒体会话）',
     deviceCmds.length === nBeforePause + 1 && pauseCmd.action === 'tap' && pauseCmd.x === 0.5 && pauseCmd.y === 0.45);
 
-  // 4) 音乐媒体会话未实现：按钮标记待 U3，点击走真实引擎返回 UNSUPPORTED 且设备 0 新指令
+  // 4) 【U3 C1 预期变更】媒体按钮代码已接入但明确标「M1 已编码 · 真机未验证」；
+  //    本测试连的是未声明 mediaSession 能力的 V1 旧模拟手机，引擎门禁必须拦截并返回 UNSUPPORTED、0 条新 cmd 到旧手机。
   await evalJs(`
     document.querySelector('[data-scene-switch="music"]').click();
     await new Promise((r) => setTimeout(r, 350));
@@ -176,7 +177,11 @@ async function main() {
   `);
   const musicBtnInfo = await evalJs(`
     const b = document.querySelector('[data-scene-action="MEDIA_PLAY_PAUSE"]');
-    return { exists: Boolean(b), impl: b && b.dataset.implemented, text: b ? b.textContent : '' };
+    return {
+      exists: Boolean(b), impl: b && b.dataset.implemented, devVerified: b && b.dataset.deviceVerified,
+      cat: b && b.dataset.category, text: b ? b.textContent : '',
+      headerText: document.getElementById('sceneActiveHeader').textContent,
+    };
   `);
   const nBeforeMedia = deviceCmds.length;
   await evalJs(`
@@ -189,12 +194,16 @@ async function main() {
       status: document.getElementById('sceneResultStatus').textContent,
       code: document.getElementById('sceneResultCode').textContent,
       detail: document.getElementById('sceneResultDetail').textContent,
+      meta: document.getElementById('sceneResultCommandId').textContent,
     };
   `);
-  check('音乐场景媒体播放按钮显式标「待 U3 · 媒体会话」且 data-implemented=false',
-    musicBtnInfo.exists && musicBtnInfo.impl === 'false' && musicBtnInfo.text.includes('待 U3'));
-  check('点击媒体播放按钮后 UI 展示真实引擎 FAILED/UNSUPPORTED 与未发指令说明，模拟手机收到 0 条新 cmd',
-    mediaRes.status === 'FAILED' && mediaRes.code === 'UNSUPPORTED' && mediaRes.detail.includes('未向手机发送任何指令')
+  check('音乐场景媒体按钮明确标「M1 已编码 · 真机未验证」、data-implemented=true 且 data-device-verified=false，标题区无虚报全绿完成',
+    musicBtnInfo.exists && musicBtnInfo.impl === 'true' && musicBtnInfo.devVerified === 'false' && musicBtnInfo.cat === 'media'
+    && musicBtnInfo.text.includes('M1') && musicBtnInfo.text.includes('真机未验证') && musicBtnInfo.headerText.includes('真机未验证')
+    && !musicBtnInfo.headerText.includes('全部动作已接入'));
+  check('对未声明 mediaSession 能力的旧模拟手机点击媒体播放：UI 展示真实引擎 FAILED/UNSUPPORTED 与未下发说明，旧手机收到 0 条新 cmd',
+    mediaRes.status === 'FAILED' && mediaRes.code === 'UNSUPPORTED' && mediaRes.detail.includes('mediaSession') && mediaRes.detail.includes('未下发指令')
+    && mediaRes.meta.includes('真机媒体效果未验证')
     && deviceCmds.length === nBeforeMedia, JSON.stringify({ delta: deviceCmds.length - nBeforeMedia, status: mediaRes.status, code: mediaRes.code }));
 
   // 5) 快捷键：默认关闭、开启后禁裸键、Ctrl+Alt 生效、输入框内不触发

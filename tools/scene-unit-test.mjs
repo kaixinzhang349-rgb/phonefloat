@@ -20,6 +20,11 @@ import {
   validateProfileInput,
 } from '../src/scene-schema.mjs';
 import { getBuiltinScenes } from '../src/scene-presets.mjs';
+import { execFileSync } from 'node:child_process';
+
+function execFileSyncGitShow(spec) {
+  return execFileSync('git', ['show', spec], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }).replace(/\r\n/g, '\n');
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -303,15 +308,58 @@ async function run() {
     getSceneById: (id) => mgr.getSceneById(id),
   });
 
-  for (const aid of ['MEDIA_PLAY_PAUSE', 'MEDIA_PREVIOUS', 'MEDIA_NEXT', 'MEDIA_SEEK_FORWARD', 'MEDIA_SEEK_BACKWARD', 'APP_LIKE']) {
-    const r = await engine.execute({ action: aid, sceneId: aid.startsWith('MEDIA_') ? (aid.includes('SEEK') ? 'podcast' : 'music') : 'short-video' });
-    // APP_LIKE 不在 short-video 默认 availableActions 中，为隔离测短路这里传 sceneId=null 验证底层拦截；场景内门禁单独测
-    const rNoScene = await engine.execute({ action: aid });
-    check(`未实现动作 ${aid} 返回 FAILED+UNSUPPORTED 且 0 次触达 executeV1/宏/模拟后端`,
-      !rNoScene.ok && rNoScene.executionStatus === 'FAILED' && rNoScene.errorCode === 'UNSUPPORTED' && rNoScene.unsupported === true
-      && !rNoScene.simulated && v1Calls.length === 0 && macroCalls.length === 0 && rNoScene.commandId,
-      `r(scene)=${r.errorCode}`);
+  // 【预期行为变更说明（AP-5c C1 批准 U3 后）】
+  // U2 时媒体动作代码未实现（implemented:false），断言引擎 0 次触达底层并返回 UNSUPPORTED。
+  // U3 C1 批准后，MEDIA_* 代码路径已实现（implemented:true，deviceVerified:false）：当目标手机声明 mediaSession 能力时，
+  // 引擎必须真实下发到 executeV1（由手机回 ACK / PERMISSION_REQUIRED 等）；但 APP_LIKE 未在 AP-5c 批准，仍保持 0 次触达短路。
+  const appLike = await engine.execute({ action: 'APP_LIKE' });
+  check('未获批开放的双击点赞 APP_LIKE 仍返回 UNSUPPORTED 且 0 次触达底层',
+    !appLike.ok && appLike.errorCode === 'UNSUPPORTED' && appLike.unsupported === true && v1Calls.length === 0 && macroCalls.length === 0);
+
+  // 门禁1：Mock 路由绝不把媒体会话伪装成控制成功（simulated:true 明示上下文，结果 ok:false + UNSUPPORTED，0 次触达 executeV1）
+  const mockMediaEngine = createActionEngine({
+    executeV1: async (action, payload) => { v1Calls.push({ action, payload }); return { ok: true, executionStatus: 'EXECUTED' }; },
+    resolveRouteInfo: () => ({ kind: 'mock' }),
+    getSceneById: () => null,
+  });
+  let mockGateOk = true;
+  for (const aid of ['MEDIA_PLAY_PAUSE', 'MEDIA_PREVIOUS', 'MEDIA_NEXT', 'MEDIA_SEEK_FORWARD', 'MEDIA_SEEK_BACKWARD']) {
+    const r = await mockMediaEngine.execute({ action: aid });
+    if (r.ok || r.errorCode !== 'UNSUPPORTED' || !r.simulated) mockGateOk = false;
   }
+  check('U3 门禁1：Mock 路由媒体动作显式返回 UNSUPPORTED（simulated:true，不假装成功）且 0 次调用 executeV1', mockGateOk && v1Calls.length === 0);
+
+  // 门禁2：旧版客户端未声明 mediaSession 能力 → 引擎拦截 UNSUPPORTED，0 下发保护旧手机
+  const oldClientEngine = createActionEngine({
+    executeV1: async (action, payload) => { v1Calls.push({ action, payload }); return { ok: true }; },
+    resolveRouteInfo: () => ({ kind: 'device', client: { capabilities: ['dedupe', 'executionStatus'] } }),
+  });
+  const oldRes = await oldClientEngine.execute({ action: 'MEDIA_PLAY_PAUSE' });
+  check('U3 门禁2：未声明 mediaSession 能力的旧客户端返回 UNSUPPORTED 且 0 下发（保护旧手机）',
+    !oldRes.ok && oldRes.errorCode === 'UNSUPPORTED' && v1Calls.length === 0);
+
+  // 门禁3：ADB 路由未接入 MediaSession → 不降级 shell input tap，返回 UNSUPPORTED
+  const adbMediaEngine = createActionEngine({
+    executeV1: async (action, payload) => { v1Calls.push({ action, payload }); return { ok: true }; },
+    resolveRouteInfo: () => ({ kind: 'adb' }),
+  });
+  const adbRes = await adbMediaEngine.execute({ action: 'MEDIA_PLAY_PAUSE' });
+  check('U3 门禁3：ADB 路由未接入媒体会话返回 UNSUPPORTED 且不降级', !adbRes.ok && adbRes.errorCode === 'UNSUPPORTED' && v1Calls.length === 0);
+
+  // 门禁4：声明了 mediaSession 能力的新客户端 → 引擎真实调用 executeV1 下发 MEDIA_*（独立数组统计不干扰下方手势计数）
+  const newClientCalls = [];
+  const newClientEngine = createActionEngine({
+    executeV1: async (action, payload) => { newClientCalls.push({ action, payload }); return { ok: true, executionStatus: 'EXECUTED', commandId: 'media-cmd-1', detail: 'dispatched-to-m1-device' }; },
+    resolveRouteInfo: () => ({ kind: 'device', client: { capabilities: ['dedupe', 'mediaSession'] } }),
+  });
+  const mPlay = await newClientEngine.execute({ action: 'MEDIA_PLAY_PAUSE' });
+  const mSeek = await newClientEngine.execute({ action: 'MEDIA_SEEK_FORWARD', params: { seconds: 30, packageName: 'com.podcast.app' } });
+  const mBadPkg = await newClientEngine.execute({ action: 'MEDIA_NEXT', params: { packageName: 'bad pkg; rm -rf' } });
+  check('U3 门禁4：具备 mediaSession 能力的新客户端真实下发 MEDIA_PLAY_PAUSE / SEEK(seconds,packageName)，非法包名被过滤',
+    mPlay.ok && mSeek.ok && mBadPkg.ok && newClientCalls.length === 3
+    && newClientCalls[0].action === 'MEDIA_PLAY_PAUSE' && Object.keys(newClientCalls[0].payload).length === 0
+    && newClientCalls[1].action === 'MEDIA_SEEK_FORWARD' && newClientCalls[1].payload.seconds === 30 && newClientCalls[1].payload.packageName === 'com.podcast.app'
+    && newClientCalls[2].payload.packageName === undefined);
 
   const unk = await engine.execute({ action: 'UNKNOWN_FOO' });
   check('未注册动作返回 UNSUPPORTED 且不下发', !unk.ok && unk.errorCode === 'UNSUPPORTED' && v1Calls.length === 0);
@@ -345,9 +393,64 @@ async function run() {
     ? filesObj.find((f) => String(f.repoPath || '').endsWith('AndroidManifest.xml'))
     : (manifestKey ? filesObj[manifestKey] : null);
   const crypto = await import('node:crypto');
-  const manifestSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'android/app/src/main/AndroidManifest.xml'))).digest('hex');
-  check('AndroidManifest.xml 与原始导出包字节级一致（未加权限/MediaButton 劫持/服务）',
-    Boolean(manifestEntry) && manifestSha === manifestEntry.sha256, manifestEntry ? manifestSha.slice(0, 16) : 'entry not found');
+  // 【AP-5c C1 批准的精确 Manifest 白名单】只允许新增 MediaSessionListenerService 那一个 service 块；
+  // 从当前文本中精确剥离该唯一允许块后，其余文本的 SHA-256 必须与原始基线 SHA-256 完全一致（任何其它字节变化都会失败）。
+  const U3_SERVICE_BLOCK = [
+    '',
+    '',
+    '        <service',
+    '            android:name=".MediaSessionListenerService"',
+    '            android:label="@string/app_name"',
+    '            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"',
+    '            android:exported="true">',
+    '            <intent-filter>',
+    '                <action android:name="android.service.notification.NotificationListenerService" />',
+    '            </intent-filter>',
+    '        </service>',
+  ].join('\n');
+  const manifestLf = fs.readFileSync(path.join(ROOT, 'android/app/src/main/AndroidManifest.xml'), 'utf8').replace(/\r\n/g, '\n');
+  const strippedManifest = manifestLf.replace(U3_SERVICE_BLOCK, '');
+  const strippedSha = crypto.createHash('sha256').update(Buffer.from(strippedManifest, 'utf8')).digest('hex');
+  check('AndroidManifest 精确白名单：除获批的唯一 MediaSessionListenerService 块外，其余字节与基线 SHA-256 完全一致',
+    Boolean(manifestEntry) && manifestLf.includes(U3_SERVICE_BLOCK)
+    && manifestLf.indexOf(U3_SERVICE_BLOCK) === manifestLf.lastIndexOf(U3_SERVICE_BLOCK)
+    && strippedSha === manifestEntry.sha256,
+    `strippedSha=${strippedSha.slice(0, 16)} expected=${manifestEntry ? manifestEntry.sha256.slice(0, 16) : '?'}`);
+
+  // uses-permission 集合与基线完全一致（没有偷偷新增任何 uses-permission 权限）；不含 MediaButtonReceiver
+  const baseManifestLf = execFileSyncGitShow('dcf578dc612d31a3272ab959077448a3243a662e:android/app/src/main/AndroidManifest.xml');
+  const permRe = /<uses-permission\s+android:name="([^"]+)"/g;
+  const curPerms = Array.from(manifestLf.matchAll(permRe)).map((m) => m[1]).sort();
+  const basePerms = Array.from(baseManifestLf.matchAll(permRe)).map((m) => m[1]).sort();
+  check('AndroidManifest 的 <uses-permission> 权限集合与基线完全一致，且无任何 MediaButtonReceiver 声明',
+    JSON.stringify(curPerms) === JSON.stringify(basePerms) && !manifestLf.includes('MediaButtonReceiver') && curPerms.length === 6,
+    curPerms.join(','));
+
+  // 空实现 NotificationListenerService 静态审计：剥离注释后代码体内绝不读取 sbn 参数，绝不读 extras/标题/正文
+  const rawListenerCode = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/com/phonefloat/remote/MediaSessionListenerService.kt'), 'utf8');
+  const codeOnly = rawListenerCode.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
+  const readsSbn = /\bsbn\s*[.?!]/.test(codeOnly) || /extras|notification\s*\.\s*extras|getCharSequence/.test(codeOnly);
+  check('MediaSessionListenerService 为空实现 NotificationListenerService，剥离注释后代码对 sbn/extras 零访问（不读通知内容）',
+    codeOnly.includes('class MediaSessionListenerService : NotificationListenerService()')
+    && codeOnly.includes('override fun onNotificationPosted(') && codeOnly.includes('override fun onNotificationRemoved(')
+    && !readsSbn);
+
+  // MediaSessionController 静态红线：真实调用 MediaSessionManager.getActiveSessions 与 transportControls，绝不走无障碍点屏或媒体键注入（剥离注释后检查代码体）
+  const mscRaw = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/com/phonefloat/remote/MediaSessionController.kt'), 'utf8');
+  const mscCode = mscRaw.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
+  check('MediaSessionController 真实使用 MediaSessionManager.getActiveSessions 与 transportControls，且无点屏/媒体键降级',
+    mscCode.includes('MediaSessionManager') && mscCode.includes('mgr.getActiveSessions(componentName)') && mscCode.includes('transportControls')
+    && !mscCode.includes('AccessibilityService') && !mscCode.includes('dispatchGesture') && !mscCode.includes('dispatchMediaKeyEvent'));
+
+  // PhoneConnectionService 正确声明 mediaSession 能力并调用 mediaSession.execute（而非 tap/swipe）
+  const pcsCode = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/com/phonefloat/remote/PhoneConnectionService.kt'), 'utf8');
+  check('PhoneConnectionService 声明 mediaSession 能力与授权状态，MEDIA_* 分支调用 mediaSession.execute',
+    pcsCode.includes('.put("mediaSession")') && pcsCode.includes('mediaSessionAuthorized') && pcsCode.includes('mediaSession.execute(action, seconds, pkg)'));
+
+  // ControlAccessibilityService.kt 与原始基线 SHA 完全一致（无障碍代码未被 U3 改动）
+  const caKey = Object.keys(filesObj).find((k) => k.endsWith('ControlAccessibilityService.kt'));
+  const caSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/com/phonefloat/remote/ControlAccessibilityService.kt'))).digest('hex');
+  check('ControlAccessibilityService.kt 与基线 SHA-256 一致（原有手势实现零改动）', Boolean(caKey) && caSha === filesObj[caKey].sha256);
 
   // src/ 零第三方依赖断言
   const srcFiles = fs.readdirSync(path.join(ROOT, 'src')).filter((f) => f.endsWith('.mjs'));

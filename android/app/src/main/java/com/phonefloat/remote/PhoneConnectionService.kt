@@ -38,6 +38,7 @@ class PhoneConnectionService : Service() {
     private var attempts = 0
     private val reconnectTask = Runnable { connect() }
     private lateinit var dedupe: DedupeStore
+    private val mediaSession: MediaSessionController by lazy { MediaSessionController(this) }
     private var lastTokenForAuthMode = ""
     private var preferQueryToken = false
 
@@ -196,8 +197,9 @@ class PhoneConnectionService : Service() {
                 .put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC))
                 .put("maxVolume", am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 .put("protocolVersion", 2)
-                .put("clientVersion", "0.3.0-b")
-                .put("capabilities", JSONArray().put("dedupe").put("executionStatus").put("bearerAuth"))
+                .put("clientVersion", "0.3.0-u3")
+                .put("capabilities", JSONArray().put("dedupe").put("executionStatus").put("bearerAuth").put("mediaSession"))
+                .put("mediaSessionAuthorized", mediaSession.isAuthorized())
         )
     }
 
@@ -223,7 +225,8 @@ class PhoneConnectionService : Service() {
         detail: String,
         executionStatus: String? = null,
         commandId: String? = null,
-        sessionId: String? = null
+        sessionId: String? = null,
+        errorCode: String? = null
     ): JSONObject {
         val obj = JSONObject()
             .put("type", "ack")
@@ -233,11 +236,19 @@ class PhoneConnectionService : Service() {
         if (!executionStatus.isNullOrEmpty()) obj.put("executionStatus", executionStatus)
         if (!commandId.isNullOrEmpty()) obj.put("commandId", commandId)
         if (!sessionId.isNullOrEmpty()) obj.put("sessionId", sessionId)
+        if (!errorCode.isNullOrEmpty()) obj.put("errorCode", errorCode)
         return obj
     }
 
-    private fun ack(webSocket: WebSocket, id: Any?, ok: Boolean, detail: String = "") {
-        safeSend(webSocket, buildAckJson(id, ok, detail))
+    private fun ack(webSocket: WebSocket, id: Any?, ok: Boolean, detail: String = "", errorCode: String? = null) {
+        // 纯 V1 非 commandId 成功回执保持原字段形状（不带 executionStatus），仅在明确失败原因时附带 errorCode
+        val obj = JSONObject()
+            .put("type", "ack")
+            .put("id", id ?: JSONObject.NULL)
+            .put("ok", ok)
+            .put("detail", detail)
+        if (!errorCode.isNullOrEmpty()) obj.put("errorCode", errorCode)
+        safeSend(webSocket, obj)
     }
 
     private fun handleCmd(webSocket: WebSocket, msg: JSONObject, receivedElapsed: Long) {
@@ -262,32 +273,32 @@ class PhoneConnectionService : Service() {
             return
         }
 
-        // 有 commandId：经 DedupeStore 去重（重复指令回缓存结果但用当次数字 id，不重复执行动作）
+        // 有 commandId：经 DedupeStore 去重（重复指令回缓存结果但用当次数字 id，不重复执行动作，含 errorCode 一并缓存）
         val sidRaw = msg.optString("sessionId", "")
         val sessionId: String? = if (sidRaw.isEmpty()) null else sidRaw
         dedupe.executeDeduped(
             commandId = commandId,
             task = { finish ->
-                execute(webSocket, msg) { ok, detail, status ->
-                    finish(DedupeCore.Result(ok, detail, status))
+                execute(webSocket, msg) { result ->
+                    finish(result)
                 }
             },
             onResult = { result ->
-                safeSend(webSocket, buildAckJson(id, result.ok, result.detail, result.executionStatus, commandId, sessionId))
+                safeSend(webSocket, buildAckJson(id, result.ok, result.detail, result.executionStatus, commandId, sessionId, result.errorCode))
             }
         )
     }
 
-    private fun execute(webSocket: WebSocket, msg: JSONObject, done: ((Boolean, String, String) -> Unit)? = null) {
+    private fun execute(webSocket: WebSocket, msg: JSONObject, done: ((DedupeCore.Result) -> Unit)? = null) {
         val id = msg.opt("id")
         val action = msg.optString("action")
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
         val acc = ControlAccessibilityService.instance
 
         // 本地闭包：异步手势回调各自持有自己的 reply，多指令并发时不会串结果
-        fun reply(ok: Boolean, detail: String = "") {
+        fun reply(ok: Boolean, detail: String = "", errorCode: String? = null) {
             val status = if (ok) "EXECUTED" else "FAILED"
-            if (done != null) done(ok, detail, status) else ack(webSocket, id, ok, detail)
+            if (done != null) done(DedupeCore.Result(ok, detail, status, errorCode)) else ack(webSocket, id, ok, detail, errorCode)
         }
 
         when (action) {
@@ -305,6 +316,19 @@ class PhoneConnectionService : Service() {
                     reply(true)
                 } catch (e: Exception) {
                     reply(false, "调节音量失败：${e.message}")
+                }
+            }
+            MEDIA_ACTION_PLAY_PAUSE, MEDIA_ACTION_NEXT, MEDIA_ACTION_PREVIOUS,
+            MEDIA_ACTION_SEEK_FORWARD, MEDIA_ACTION_SEEK_BACKWARD -> {
+                // U3 M1 严格媒体会话控制：只走 MediaSessionManager/MediaController，绝不降级点屏或媒体键
+                val seconds = msg.optInt("seconds", 15)
+                val pkgRaw = msg.optString("packageName", "")
+                val pkg = if (pkgRaw.isBlank()) null else pkgRaw
+                val result = mediaSession.execute(action, seconds, pkg)
+                if (done != null) {
+                    done(DedupeCore.Result(result.ok, result.detail, result.executionStatus, result.errorCode))
+                } else {
+                    ack(webSocket, id, result.ok, result.detail, result.errorCode)
                 }
             }
             "back" -> {

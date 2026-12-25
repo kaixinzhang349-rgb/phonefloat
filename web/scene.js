@@ -22,6 +22,7 @@
     warnDismissedKey: '',
     wheelLockUntil: 0,
     selectedMacroId: '',
+    mediaPackageName: '',
     toastTimer: 0,
   };
 
@@ -117,6 +118,14 @@
       const sel = document.getElementById('sceneMacroSelect');
       const macroId = (sel && sel.value) || S.selectedMacroId || (scene.actionSettings && scene.actionSettings.EXECUTE_SHORTCUT && scene.actionSettings.EXECUTE_SHORTCUT.macroId) || '';
       sendParams.macroId = macroId;
+    }
+    if (String(actionId).startsWith('MEDIA_')) {
+      const pkg = (S.mediaPackageName || '').trim();
+      if (pkg) sendParams.packageName = pkg;
+      if ((actionId === 'MEDIA_SEEK_FORWARD' || actionId === 'MEDIA_SEEK_BACKWARD') && sendParams.seconds === undefined) {
+        const sec = scene.actionSettings && scene.actionSettings[actionId] && scene.actionSettings[actionId].seconds;
+        if (sec) sendParams.seconds = sec;
+      }
     }
     PF.send({
       type: 'action',
@@ -274,6 +283,7 @@
 
     const enabled = (active.enabledActions || []).map(actionDef).filter(Boolean);
     const unimpl = enabled.filter((d) => !d.implemented).length;
+    const mediaCount = enabled.filter((d) => d.category === 'media').length;
     const macros = S.conn.macros || [];
     const mm = active.mouseMappings || {};
     const mmDownDef = actionDef(mm.wheelDown);
@@ -291,10 +301,13 @@
       } else if (active.actionSettings && active.actionSettings[d.id] && active.actionSettings[d.id].seconds) {
         note += ` · 步长 ${active.actionSettings[d.id].seconds}s`;
       }
+      const badgeHtml = d.category === 'media'
+        ? '<span class="scene-tag warn">M1 已编码 · 真机未验证</span>'
+        : (d.implemented ? '<span class="scene-tag ok">已接入引擎</span>' : '<span class="scene-tag warn">待开放</span>');
       return `
-        <button type="button" class="scene-act-btn" data-scene-action="${esc(d.id)}" data-implemented="${d.implemented ? 'true' : 'false'}">
+        <button type="button" class="scene-act-btn" data-scene-action="${esc(d.id)}" data-implemented="${d.implemented ? 'true' : 'false'}" data-device-verified="false" data-category="${esc(d.category || '')}">
           <span class="scene-act-label">${esc(d.shortLabel || d.label)}</span>
-          <span class="scene-tag ${d.implemented ? 'ok' : 'warn'}">${d.implemented ? '已接入引擎' : (d.category === 'media' ? '待 U3 · 媒体会话' : '待开放')}</span>
+          ${badgeHtml}
           <span class="scene-act-note">${esc(note)}</span>
           <span class="scene-act-shortcut">${hk ? esc(hk) : ''}</span>
         </button>`;
@@ -316,7 +329,9 @@
           <p>${esc(active.description)}</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          ${unimpl ? `<span class="scene-tag warn">${unimpl} 项待接入，点击返回 UNSUPPORTED</span>` : '<span class="scene-tag ok">全部动作已接入</span>'}
+          ${unimpl ? `<span class="scene-tag warn">${unimpl} 项待开放</span>` : ''}
+          ${mediaCount ? `<span class="scene-tag warn">${mediaCount} 项媒体会话需通知使用权·真机未验证</span>` : ''}
+          ${!unimpl && !mediaCount ? '<span class="scene-tag ok">全部动作已接入引擎</span>' : ''}
           <span class="scene-tag">v${esc(active.version)}</span>
           <button type="button" class="scene-btn" data-scene-op="choose-scenes">更换场景</button>
           <button type="button" class="scene-btn" data-scene-op="go-classic">经典工作台</button>
@@ -354,10 +369,12 @@
 
     let text = cur.detail || '';
     if (cur.errorCode === 'UNSUPPORTED') {
-      text = `媒体/动作尚未接入：${cur.detail}（执行状态 ${cur.executionStatus}，错误码 UNSUPPORTED；未向手机发送任何指令，未降级点屏）`;
+      text = `${cur.detail}（执行状态 ${cur.executionStatus}，错误码 UNSUPPORTED）`;
     }
     detail.textContent = text;
-    cid.textContent = cur.commandId ? `commandId: ${cur.commandId}` : (cur.clientCommandId ? `clientCommandId: ${cur.clientCommandId}` : '');
+    const baseMeta = cur.commandId ? `commandId: ${cur.commandId}` : (cur.clientCommandId ? `clientCommandId: ${cur.clientCommandId}` : '');
+    const mediaTag = cur.action && String(cur.action).startsWith('MEDIA_') ? ' · 媒体 M1 代码路径（真机媒体效果未验证）' : '';
+    cid.textContent = baseMeta + mediaTag;
     sim.hidden = !(cur.simulated === true);
   }
 
@@ -416,6 +433,12 @@
         <span class="scene-muted">仅在场景面板区域（#scenePanelStage）内生效，不影响经典画面或页面其它位置滚动。</span>
       </div>
       ${sceneNamePart}
+      ${active && (active.availableActions || []).some((id) => id.startsWith('MEDIA_')) ? `
+      <div class="scene-setting-row">
+        <label class="scene-muted">可选目标媒体 App 包名（多会话消歧用，如 com.example.music）：
+          <input class="scene-field" id="sceneMediaPackageInput" value="${esc(S.mediaPackageName)}" placeholder="留空则仅在可唯一判定时选择" style="margin-left:6px">
+        </label>
+      </div>` : ''}
       <div class="scene-setting-row" style="border-top:1px solid var(--line);padding-top:12px">
         <button type="button" class="scene-btn primary" data-scene-op="new-custom">＋ 新建自定义场景</button>
         <span class="scene-muted">可自由组合动作与快捷键；用户新建场景可删除。</span>
@@ -584,6 +607,8 @@
       toast(e.target.checked ? '滚轮映射已开启（仅在场景面板内生效）' : '滚轮映射已关闭');
     } else if (e.target.id === 'sceneMacroSelect') {
       S.selectedMacroId = e.target.value || '';
+    } else if (e.target.id === 'sceneMediaPackageInput') {
+      S.mediaPackageName = String(e.target.value || '').trim();
     }
   });
 

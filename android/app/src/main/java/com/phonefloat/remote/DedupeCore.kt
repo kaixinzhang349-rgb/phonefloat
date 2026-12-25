@@ -15,7 +15,7 @@ class DedupeCore(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val onChanged: (() -> Unit)? = null
 ) {
-    data class Result(val ok: Boolean, val detail: String, val executionStatus: String)
+    data class Result(val ok: Boolean, val detail: String, val executionStatus: String, val errorCode: String? = null)
     data class StoredEntry(val commandId: String, val result: Result, val savedWallMs: Long)
 
     private data class Stored(val result: Result, val savedWallMs: Long)

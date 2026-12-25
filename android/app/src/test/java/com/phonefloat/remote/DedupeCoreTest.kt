@@ -176,6 +176,43 @@ class DedupeCoreTest {
     }
 
     @Test
+    fun errorCodeIsCachedForFailedResultsToPreventNonIdempotentReplay() {
+        val core = DedupeCore(maxEntries = 16, ttlMs = 60_000L)
+        val runs = AtomicInteger(0)
+        val results = mutableListOf<DedupeCore.Result>()
+        val make = {
+            core.executeDeduped("media-perm-fail", { done ->
+                val n = runs.incrementAndGet()
+                done(DedupeCore.Result(false, "未开启通知使用权", "FAILED", "PERMISSION_REQUIRED"))
+            }) { results.add(it) }
+        }
+        make()
+        make()
+        assertEquals(1, runs.get())
+        assertEquals(2, results.size)
+        assertEquals("PERMISSION_REQUIRED", results[1].errorCode)
+        assertEquals("FAILED", results[1].executionStatus)
+    }
+
+    @Test
+    fun errorCodeSurvivesExportAndRestoreRoundTrip() {
+        val now = System.currentTimeMillis()
+        val c1 = DedupeCore(maxEntries = 16, ttlMs = 60_000L, clockMs = { now })
+        c1.executeDeduped("media-no-session", { done ->
+            done(DedupeCore.Result(false, "无活跃媒体会话", "FAILED", "NO_ACTIVE_SESSION"))
+        }) {}
+        val exported = c1.exportRecords()
+        assertEquals("NO_ACTIVE_SESSION", exported[0].result.errorCode)
+
+        val c2 = DedupeCore(maxEntries = 16, ttlMs = 60_000L, clockMs = { now })
+        c2.restoreRecords(exported)
+        var restored: DedupeCore.Result? = null
+        c2.executeDeduped("media-no-session", { done -> done(DedupeCore.Result(true, "should-not-run", "EXECUTED")) }) { restored = it }
+        assertEquals("NO_ACTIVE_SESSION", restored!!.errorCode)
+        assertFalse(restored!!.ok)
+    }
+
+    @Test
     fun concurrentDuplicateCallsNeverExecuteTaskTwice() {
         val core = DedupeCore(maxEntries = 64, ttlMs = 60_000L)
         val runs = AtomicInteger(0)
