@@ -420,7 +420,8 @@ export function createPairingBroker({
     });
     tomb.deviceId = rec.id;
 
-    const saved = await configStore.save();
+    // configStore.save() 正常返回 Promise<boolean>；防御其实现/故障钩子 reject（抛异常）的情况同样走 PERSIST_FAILED 回滚
+    const saved = await configStore.save().catch(() => false);
     if (!saved) {
       deviceRegistry.remove(rec.id);
       delete tomb.deviceId;

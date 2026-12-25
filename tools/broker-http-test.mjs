@@ -742,6 +742,24 @@ async function main() {
       pfBegin.status === 200 && pfResp.status === 500 && isFail3(pfResp, 'PERSIST_FAILED') && env.app.deviceRegistry.list().length === beforeDevs,
       `begin=${pfBegin.status} confirm=${pfResp.status}:${pfResp.body && pfResp.body.errorCode} devs=${beforeDevs}->${env.app.deviceRegistry.list().length}`);
 
+    // 500 PERSIST_FAILED 补充：save() Promise reject（抛异常）也必须回滚注册表并映射固定 3 键（不逃逸成 2 键内部错误）
+    const brPfRej = (await httpJson('POST', base + '/api/pair/broker/create', {}, { 'x-api-token': apiToken })).body;
+    trackSecret(brPfRej.secret);
+    const ipPfRej = newIp();
+    const nPfRej = crypto.randomBytes(32).toString('base64url');
+    const pfBeginRej = await p1({ pairingId: brPfRej.pairingId, secret: brPfRej.secret, deviceNonce: nPfRej, clientPubKey }, ipPfRej);
+    const beforeDevsRej = env.app.deviceRegistry.list().length;
+    let rejectMode = true;
+    env.app.configStore.save = () => {
+      if (rejectMode) { rejectMode = false; return Promise.reject(new Error('simulated-save-rejection')); }
+      return origSave();
+    };
+    const pfRespRej = await p2({ pairingId: brPfRej.pairingId, secret: brPfRej.secret, deviceNonce: nPfRej, approved: true }, ipPfRej);
+    env.app.configStore.save = origSave;
+    check('P2 configStore.save Promise reject（抛错）同样回滚注册表并返回 500 PERSIST_FAILED 固定 3 键',
+      pfBeginRej.status === 200 && pfRespRej.status === 500 && isFail3(pfRespRej, 'PERSIST_FAILED') && env.app.deviceRegistry.list().length === beforeDevsRej,
+      `begin=${pfBeginRej.status} confirm=${pfRespRej.status}:${pfRespRej.body && pfRespRej.body.errorCode} devs=${beforeDevsRej}->${env.app.deviceRegistry.list().length}`);
+
     // 503 CAPACITY_EXHAUSTED（mock pairingBroker.createPairing 返回 PAIRING_CAPACITY）
     const origCreatePairing = env.app.pairingBroker.createPairing;
     env.app.pairingBroker.createPairing = () => ({ ok: false, errorCode: 'PAIRING_CAPACITY', detail: '容量已满' });
