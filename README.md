@@ -2,7 +2,7 @@
 
 在电脑上用**网页 / 置顶浮窗**，以鼠标操控 Android 手机：抖音上下滑、暂停/继续、返回、主页、调音量；支持**手机只联网**（无需同 Wi-Fi / 热点 / USB / 蓝牙）、**多设备**、**自动浏览**、**自定义快捷宏**与 **HTTP API**。演示模式零依赖，仅需 Node.js 18+（当前在 Node 22 验证；`tools/sim-phone.mjs` 与测试用到 Node 22 内置 WebSocket，需 Node 22+）。
 
-> 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议）。
+> 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议） · **[给电脑 AI 一键部署：复制话术/丢链接（豆包工作、WorkBuddy）](docs/AI-SETUP-PROMPT.md)**
 
 **English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB, no USB, and no same-network requirement. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`; the phone dials out to a public entry which forwards just `POST /api/pair` and WebSocket `/device`. Status: desktop/server paths, protocols and the U2 scene layer are tested with isolated automated suites (`npm run test:all`, 204 assertions in the isolated dev workspace); the Android client compiles with an isolated JDK 17 / AGP 8.5.2 / SDK 34 toolchain (`assembleDebug`) and passes pure-JVM unit tests (`DedupeCoreTest`, 11/11), but has **not** been installed on or device-tested against a real phone in this isolated workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
