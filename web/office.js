@@ -180,21 +180,281 @@
   }
   setInterval(updatePairExpire, 1000);
 
-  /* 配对二维码：手机 App 点「扫码配对」→ 扫这个码即可（不用手输地址+配对码） */
+  /* 配对二维码（F08）：默认 legacy 6 位码；broker 模式走 B1/B2 HTTP，secret 只放本 IIFE 闭包内存 */
+  const qrModeSelect = $('#pairQrModeSelect');
+  const qrModeHint = $('#pairQrModeHint');
+  const brokerStatusEl = $('#pairBrokerStatus');
+  const btnBrokerRefresh = $('#btnBrokerPairRefresh');
+  const degradedBanner = $('#pairSecurityDegraded');
+  const QR_MODE_HINT_LEGACY = '默认传统 6 位码配对，兼容所有版本 App；V2 安全配对需 App 支持加密信封，配对密钥只保留在页面内存。';
+  const QR_MODE_HINT_BROKER = 'V2 安全配对：二维码含一次性短时 secret 与配对 ID（不含长期 token）；手机确认后仅下发加密信封，30 秒窗口内最多重取 2 次。';
+
+  let qrMode = 'legacy';
   let qrLastCode = '';
+  let securityDegradedFlag = false;
+  const brokerPair = {
+    epoch: 0,
+    pairingId: '',
+    secret: '',
+    expiresAt: 0,
+    origin: '',
+    uri: '',
+    qrDataUrl: '',
+    status: 'idle', // idle|creating|waiting|done|expired|rejected|failed
+    detail: '',
+    pollTimer: null,
+  };
+
+  function clearBrokerSecret() {
+    brokerPair.secret = '';
+    brokerPair.uri = '';
+    brokerPair.qrDataUrl = '';
+  }
+
+  function stopBrokerPoll() {
+    if (brokerPair.pollTimer) { clearTimeout(brokerPair.pollTimer); brokerPair.pollTimer = null; }
+  }
+
+  function resetBrokerPair(status = 'idle', detail = '') {
+    stopBrokerPoll();
+    brokerPair.epoch += 1;
+    brokerPair.pairingId = '';
+    brokerPair.expiresAt = 0;
+    brokerPair.origin = '';
+    brokerPair.status = status;
+    brokerPair.detail = detail;
+    clearBrokerSecret();
+  }
+
+  function setBrokerStatusText(text, visible = true) {
+    if (!brokerStatusEl) return;
+    brokerStatusEl.hidden = !visible;
+    brokerStatusEl.textContent = visible ? text : '';
+  }
+
+  function renderSecurityDegradedBanner() {
+    if (!degradedBanner) return;
+    degradedBanner.hidden = !securityDegradedFlag;
+    degradedBanner.textContent = securityDegradedFlag
+      ? '存储保护降级中（securityDegraded）：已暂停新的配对，修复存储并恢复持久化后自动解除；既有正常设备控制不受影响。'
+      : '';
+  }
+
+  async function pollBrokerStatus(myEpoch) {
+    if (myEpoch !== brokerPair.epoch || qrMode !== 'broker') return;
+    if (!brokerPair.pairingId || brokerPair.status !== 'waiting') return;
+    if (Date.now() >= brokerPair.expiresAt) {
+      brokerPair.status = 'expired';
+      brokerPair.detail = '安全配对码已过期，密钥已从页面内存清除，请点击「刷新安全配对码」。';
+      clearBrokerSecret();
+      qrLastCode = '';
+      renderPairQr(false);
+      return;
+    }
+    try {
+      const resp = await fetch('/api/pair/broker/inspect', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-token': S.apiToken || '' },
+        body: JSON.stringify({ pairingId: brokerPair.pairingId }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (myEpoch !== brokerPair.epoch || qrMode !== 'broker') return;
+      if (resp.status === 503 && data && data.errorCode === 'DEGRADED_MODE') {
+        brokerPair.status = 'failed';
+        brokerPair.detail = '存储保护降级中，暂停新配对，请稍后刷新。';
+        clearBrokerSecret();
+        renderPairQr(false);
+        return;
+      }
+      const info = data && data.ok && data.pairing ? data.pairing : null;
+      const st = info && typeof info.state === 'string' ? info.state : '';
+      if (st === 'CONSUMED') {
+        brokerPair.status = 'done';
+        brokerPair.detail = '配对成功：手机已确认并领取加密令牌信封，密钥已从页面内存清除。';
+        clearBrokerSecret();
+        qrLastCode = '';
+        renderPairQr(false);
+        return;
+      }
+      if (st === 'REJECTED') {
+        brokerPair.status = 'rejected';
+        brokerPair.detail = '手机端取消了本次配对授权（USER_REJECTED）。可点击「刷新安全配对码」重新发起。';
+        clearBrokerSecret();
+        qrLastCode = '';
+        renderPairQr(false);
+        return;
+      }
+      if (st === 'EXPIRED') {
+        brokerPair.status = 'expired';
+        brokerPair.detail = '安全配对码已过期（PAIRING_EXPIRED），请点击「刷新安全配对码」。';
+        clearBrokerSecret();
+        qrLastCode = '';
+        renderPairQr(false);
+        return;
+      }
+      if (st === 'LOCKED') {
+        brokerPair.status = 'failed';
+        brokerPair.detail = '本次配对因凭证连续错误已被锁定作废（PAIRING_LOCKED），请刷新重新配对。';
+        clearBrokerSecret();
+        qrLastCode = '';
+        renderPairQr(false);
+        return;
+      }
+      if (!info) {
+        brokerPair.status = 'failed';
+        brokerPair.detail = '未查到该安全配对会话（可能已被清理或接口未开启），请刷新重试。';
+        clearBrokerSecret();
+        qrLastCode = '';
+        renderPairQr(false);
+        return;
+      }
+      brokerPair.detail = st === 'AWAITING_DEVICE_CONFIRM'
+        ? '手机已扫码并绑定（AWAITING_DEVICE_CONFIRM），请在手机上确认授权…'
+        : '等待手机扫码（CREATED）… 剩余 ' + Math.max(1, Math.ceil((brokerPair.expiresAt - Date.now()) / 1000)) + ' 秒';
+      renderPairQr(false);
+    } catch {
+      if (myEpoch === brokerPair.epoch && qrMode === 'broker' && brokerPair.status === 'waiting') {
+        brokerPair.detail = '查询配对状态网络异常，正在重试…';
+      }
+    }
+    if (myEpoch === brokerPair.epoch && qrMode === 'broker' && brokerPair.status === 'waiting') {
+      brokerPair.pollTimer = setTimeout(() => { void pollBrokerStatus(myEpoch); }, 800);
+    }
+  }
+
+  async function startBrokerPairSession() {
+    resetBrokerPair('creating', '正在创建安全配对会话…');
+    const myEpoch = brokerPair.epoch;
+    qrLastCode = '';
+    renderPairQr(false);
+    if (securityDegradedFlag) {
+      brokerPair.status = 'failed';
+      brokerPair.detail = '存储保护降级中（DEGRADED_MODE），暂停新配对，请修复存储后再试。';
+      renderPairQr(false);
+      return;
+    }
+    try {
+      const origin = (S.publicUrl || location.origin).replace(/\/+$/, '');
+      const resp = await fetch('/api/pair/broker/create', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-token': S.apiToken || '' },
+        body: JSON.stringify({ deviceNameHint: '网页扫码设备' }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (myEpoch !== brokerPair.epoch || qrMode !== 'broker') {
+        // 已切换走：若 B1 已建立会话，secret 仅在此局部短暂存在并立即随函数返回丢弃
+        return;
+      }
+      if (!resp.ok || !data || data.ok !== true || typeof data.pairingId !== 'string' || typeof data.secret !== 'string') {
+        const code = data && data.errorCode ? String(data.errorCode) : ('HTTP_' + resp.status);
+        brokerPair.status = 'failed';
+        brokerPair.detail = (code === 'DEGRADED_MODE')
+          ? '存储保护降级中（DEGRADED_MODE），暂停新配对。'
+          : ('安全配对接口未就绪或创建失败（' + code + '）。请确认服务端已开启 PAIR_BROKER_HTTP，或切回传统 6 位码。');
+        renderPairQr(false);
+        return;
+      }
+      if (!/^pp_[0-9a-f]{32}$/.test(data.pairingId) || !/^[A-Za-z0-9_-]{32}$/.test(data.secret)) {
+        brokerPair.status = 'failed';
+        brokerPair.detail = '服务端返回的配对参数格式不合法，已丢弃，请重试。';
+        renderPairQr(false);
+        return;
+      }
+      const exp = Number(data.expiresAt);
+      if (!Number.isFinite(exp) || exp <= Date.now()) {
+        brokerPair.status = 'failed';
+        brokerPair.detail = '服务端返回的配对有效期无效，已丢弃。';
+        renderPairQr(false);
+        return;
+      }
+      const encServer = encodeURIComponent(origin);
+      const uri = 'phonefloat://pair?v=2&server=' + encServer
+        + '&pairingId=' + data.pairingId + '&secret=' + data.secret + '&exp=' + exp;
+      const uriBytes = new TextEncoder().encode(uri).length;
+      if (encServer.length > 200 || uriBytes !== 133 + encServer.length || uriBytes > 333) {
+        brokerPair.status = 'failed';
+        brokerPair.detail = '服务器地址编码后过长（encServer ' + encServer.length + ' 字符，URI ' + uriBytes + ' 字节；要求 ≤200 且 ≤333），无法生成 V2 码。请改用较短地址。';
+        renderPairQr(false);
+        return;
+      }
+      brokerPair.pairingId = data.pairingId;
+      brokerPair.secret = data.secret;
+      brokerPair.expiresAt = exp;
+      brokerPair.origin = origin;
+      brokerPair.uri = uri;
+      brokerPair.status = 'waiting';
+      brokerPair.detail = '等待手机扫码（CREATED）…';
+      renderPairQr(false);
+      brokerPair.pollTimer = setTimeout(() => { void pollBrokerStatus(myEpoch); }, 800);
+    } catch {
+      if (myEpoch !== brokerPair.epoch || qrMode !== 'broker') return;
+      brokerPair.status = 'failed';
+      brokerPair.detail = '创建安全配对请求失败（网络异常），请检查连接后点击「刷新安全配对码」。';
+      renderPairQr(false);
+    }
+  }
+
   function renderPairQr(expired) {
     const imgs = [$('#simpleQr'), $('#pairQr')].filter(Boolean);
     if (!imgs.length || typeof window.qrcode !== 'function') return;
+    const origin = (S.publicUrl || location.origin).replace(/\/+$/, '');
+
+    if (qrMode === 'broker') {
+      if (btnBrokerRefresh) btnBrokerRefresh.hidden = false;
+      if (qrModeHint) qrModeHint.textContent = QR_MODE_HINT_BROKER;
+      const bpActive = brokerPair.status === 'waiting' && brokerPair.pairingId && brokerPair.uri
+        && Date.now() < brokerPair.expiresAt && brokerPair.origin === origin;
+      if (!bpActive) {
+        if (brokerPair.status === 'waiting' && Date.now() >= brokerPair.expiresAt) {
+          brokerPair.status = 'expired';
+          brokerPair.detail = '安全配对码已过期，请点击「刷新安全配对码」。';
+          clearBrokerSecret();
+        }
+        imgs.forEach((im) => { im.style.visibility = 'hidden'; });
+        qrLastCode = '';
+        setBrokerStatusText(brokerPair.detail || '请选择「刷新安全配对码」生成 V2 二维码', true);
+        return;
+      }
+      // 缓存键同时纳入 mode、pairingId、expiresAt、publicUrl（origin）
+      const qrCacheKey = 'broker|' + qrMode + '|' + brokerPair.pairingId + '|' + brokerPair.expiresAt + '|' + (S.publicUrl || origin);
+      if (qrCacheKey !== qrLastCode || brokerPair.qrDataUrl === '') {
+        try {
+          const qr = window.qrcode(0, 'M');
+          qr.addData(brokerPair.uri);
+          qr.make();
+          brokerPair.qrDataUrl = qr.createDataURL(4, 2);
+          qrLastCode = qrCacheKey;
+        } catch {
+          brokerPair.status = 'failed';
+          brokerPair.detail = '二维码编码失败（内容超限），请更换更短的服务器地址。';
+          clearBrokerSecret();
+          imgs.forEach((im) => { im.style.visibility = 'hidden'; });
+          setBrokerStatusText(brokerPair.detail, true);
+          return;
+        }
+      }
+      const local = /^https?:\/\/(127\.0\.0\.1|localhost)\b/i.test(origin);
+      imgs.forEach((im) => {
+        im.src = brokerPair.qrDataUrl;
+        im.style.visibility = 'visible';
+        im.title = local ? '本机回环地址仅供同机调试；手机跨机扫码请在「接入」配置手机可达地址' : '手机 App「扫码配对」扫此 V2 安全码';
+      });
+      setBrokerStatusText(brokerPair.detail, true);
+      return;
+    }
+
+    // legacy（默认）：与原 6 位码二维码负载与缓存行为完全兼容（缓存键显式带 mode）
+    if (btnBrokerRefresh) btnBrokerRefresh.hidden = true;
+    if (qrModeHint) qrModeHint.textContent = QR_MODE_HINT_LEGACY;
+    setBrokerStatusText('', false);
     if (expired || !S.pairCode || S.pairCode === '------') {
       imgs.forEach((im) => { im.style.visibility = 'hidden'; });
       qrLastCode = '';
       return;
     }
-    // 缓存键包含 publicUrl，修复只改公网地址不改配对码时二维码不刷新的问题
-    const qrCacheKey = S.pairCode + '|' + (S.publicUrl || '');
+    const qrCacheKey = 'legacy|' + S.pairCode + '|' + (S.publicUrl || '');
     if (qrCacheKey === qrLastCode) { imgs.forEach((im) => { im.style.visibility = 'visible'; }); return; }
     try {
-      const origin = (S.publicUrl || location.origin).replace(/\/+$/, '');
       const payload = 'phonefloat://pair?server=' + encodeURIComponent(origin) + '&code=' + encodeURIComponent(S.pairCode);
       const qr = window.qrcode(0, 'M');
       qr.addData(payload);
@@ -209,6 +469,30 @@
       qrLastCode = qrCacheKey;
     } catch (e) { /* ignore */ }
   }
+
+  if (qrModeSelect) {
+    qrModeSelect.value = 'legacy';
+    qrModeSelect.addEventListener('change', () => {
+      const v = qrModeSelect.value === 'broker' ? 'broker' : 'legacy';
+      if (v === qrMode) return;
+      qrMode = v;
+      qrLastCode = '';
+      if (qrMode !== 'broker') {
+        resetBrokerPair('idle', '');
+      } else {
+        void startBrokerPairSession();
+        return;
+      }
+      renderPairQr(false);
+    });
+  }
+  if (btnBrokerRefresh) {
+    btnBrokerRefresh.addEventListener('click', () => {
+      btnBrokerRefresh.blur();
+      if (qrMode === 'broker') void startBrokerPairSession();
+    });
+  }
+  window.addEventListener('pagehide', () => { resetBrokerPair('idle', ''); });
 
   btnNewPair.addEventListener('click', () => { btnNewPair.blur(); PF.send({ type: 'newPairCode' }); });
   btnCopyPair.addEventListener('click', () => {
@@ -447,6 +731,15 @@
     if (msg.routine) S.routine = msg.routine;
     if (typeof msg.mode === 'string') S.mode = msg.mode;
     if (typeof msg.maxVolume === 'number') PF.state.maxVolume = msg.maxVolume;
+    if (typeof msg.securityDegraded === 'boolean') {
+      securityDegradedFlag = msg.securityDegraded;
+      renderSecurityDegradedBanner();
+      if (securityDegradedFlag && qrMode === 'broker' && brokerPair.status === 'waiting') {
+        const degradedMsg = '存储保护降级中（securityDegraded），已停止当前安全配对，密钥已清除。';
+        resetBrokerPair('failed', degradedMsg);
+        qrLastCode = '';
+      }
+    }
     renderDevices();
     renderPair();
     renderRoutine();

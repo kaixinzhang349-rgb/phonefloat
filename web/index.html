@@ -233,7 +233,18 @@
                 <span class="pair-expire" id="pairExpire"></span>
               </div>
               <div class="pair-code" id="pairCode">------</div>
+              <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
+                <label for="pairQrModeSelect" class="pair-label">二维码模式</label>
+                <select id="pairQrModeSelect" class="field" style="max-width:250px">
+                  <option value="legacy" selected>传统 6 位码（默认）</option>
+                  <option value="broker">V2 安全配对（加密信封）</option>
+                </select>
+                <button class="btn-ghost" id="btnBrokerPairRefresh" type="button" hidden>刷新安全配对码</button>
+              </div>
               <div class="pair-qr"><img id="pairQr" alt="配对二维码"><span>手机 App「扫码配对」扫这里</span></div>
+              <p class="fine" id="pairQrModeHint">默认传统 6 位码配对，兼容所有版本 App；V2 安全配对需 App 支持加密信封，配对密钥只保留在页面内存。</p>
+              <p class="fine" id="pairBrokerStatus" role="status" hidden></p>
+              <p class="fine" id="pairSecurityDegraded" role="alert" hidden style="color:#c0392b"></p>
               <div class="row">
                 <button class="btn-primary" id="btnNewPair" type="button">换一个配对码</button>
                 <button class="btn-ghost" id="btnCopyPair" type="button">复制配对信息</button>
