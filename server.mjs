@@ -12,6 +12,11 @@
  *  DEVICE_PORT    设备面监听器端口（默认 0 自动分配）
  *  TRUST_PROXY    为 1/true 时采信受信反代传入的 X-Real-IP 做按 IP 配对限速
  *  WS_MAX_MESSAGE_BYTES  入站 WS 单帧/重组消息上限（默认 65536 = 64KB）
+ *  PAIR_BROKER_HTTP       为 1/true 时开启 B1/B2/P1/P2/R1（默认 false）
+ *  RELAY_ENABLED          为 1/true 时开启电脑侧出站 relay-client（默认 false）
+ *  RELAY_LOCAL_URL        电脑侧 Controller 出站连接用的 Relay 地址（绝不下发给手机）
+ *  RELAY_PUBLIC_URL       手机端 R1 唯一 Relay 下发地址来源（非空且路径 /relay，非回环须 wss）
+ *  INTERNAL_BROKER_SECRET 可选同机跨进程验票内部密钥（>=32 字符，环境变量内存注入，绝不打印/落盘）
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +46,10 @@ async function main() {
   const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
   const pairCodeEnv = String(process.env.PAIR_CODE || '').trim();
 
+  // AP-6a 新增开关：全部默认关闭，仅显式 '1'/'true' 开启
+  const brokerHttpEnabled = process.env.PAIR_BROKER_HTTP === '1' || process.env.PAIR_BROKER_HTTP === 'true';
+  const relayEnabled = process.env.RELAY_ENABLED === '1' || process.env.RELAY_ENABLED === 'true';
+
   const controller = createSharedController({
     dataDir,
     host,
@@ -52,6 +61,11 @@ async function main() {
     devicePort: Number(process.env.DEVICE_PORT || 0),
     trustProxy: process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true',
     wsMaxMessageBytes: Number(process.env.WS_MAX_MESSAGE_BYTES || 65536),
+    brokerHttpEnabled,
+    relayEnabled,
+    relayLocalUrl: String(process.env.RELAY_LOCAL_URL || '').trim(),
+    relayPublicUrl: String(process.env.RELAY_PUBLIC_URL || '').trim(),
+    internalBrokerSecret: String(process.env.INTERNAL_BROKER_SECRET || ''),
   });
 
   const bound = await controller.start();
@@ -67,6 +81,8 @@ async function main() {
   console.log(`  数据文件   : ${controller.configStore.configFile}`);
   if (bound.devicePort !== null) console.log(`  设备面端口 : ${deviceHost}:${bound.devicePort}（仅 /api/pair 与 /device）`);
   console.log('  公网边界   : 严禁反代 / 或 /ws；公网只放行 POST /api/pair 与 /device');
+  if (brokerHttpEnabled) console.log('  Broker HTTP: 已开启（仅回环或 HTTPS/受信反代 HTTPS 可用，非回环明文一律拒绝）');
+  if (relayEnabled) console.log('  Relay 出站 : 已开启（仅电脑侧 relayLocalUrl，手机侧 R1 仅下发 relayPublicUrl）');
   console.log('');
 
   let shuttingDown = false;

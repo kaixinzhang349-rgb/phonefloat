@@ -143,7 +143,7 @@ async function main() {
   closers.push(() => app.stop());
   const httpBase = `http://127.0.0.1:${startedPort}`;
 
-  const broker = createPairingBroker({ configStore: app.configStore, deviceRegistry: app.deviceRegistry });
+  const broker = createPairingBroker({ configStore: app.configStore, deviceRegistry: app.deviceRegistry, tokenDeliveryMode: 'plain-https' });
 
   const relayVerifier = (m) => {
     // 允许测试内为已配对设备重签一次性重连票据（模拟生产由 Broker 签发新 relayTicket）
@@ -178,7 +178,7 @@ async function main() {
   const createP = broker.createPairing({ controllerId: ctrlId, deviceNameHint: '跨模块测试手机' });
   const phoneNonce = 'nonce-cross-module-abcdef123456';
 
-  const unconfirmed = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, deviceNonce: phoneNonce, approved: true });
+  const unconfirmed = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, secret: createP.secret, deviceNonce: phoneNonce, approved: true });
   check('未在手机端发起绑定与确认就请求配对被拒绝，不产生任何注册设备',
     !unconfirmed.ok && app.deviceRegistry.list().length === 0);
 
@@ -188,14 +188,14 @@ async function main() {
   const beginOk = broker.beginPairingOnDevice({ pairingId: createP.pairingId, secret: createP.secret, deviceNonce: phoneNonce, deviceName: '跨模块测试手机', model: 'Cross-P' });
   check('正确 secret + deviceNonce 完成设备身份绑定进入待确认', beginOk.ok && beginOk.status === 'AWAITING_DEVICE_CONFIRM');
 
-  const crossConfirm = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, deviceNonce: 'nonce-attacker-different-99', approved: true });
+  const crossConfirm = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, secret: createP.secret, deviceNonce: 'nonce-attacker-different-99', approved: true });
   check('非绑定 deviceNonce 冒领确认被拒绝（DEVICE_BINDING_MISMATCH）', !crossConfirm.ok && crossConfirm.errorCode === 'DEVICE_BINDING_MISMATCH');
 
-  const paired = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, deviceNonce: phoneNonce, approved: true });
+  const paired = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, secret: createP.secret, deviceNonce: phoneNonce, approved: true });
   check('手机明确确认后签发 deviceId / deviceToken / 短时 relayTicket，本地只存 token 哈希',
     paired.ok && /^pfd_/.test(paired.token) && /^rt_/.test(paired.relayTicket) && Boolean(app.deviceRegistry.findByToken(paired.token)));
 
-  const replayPair = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, deviceNonce: phoneNonce, approved: true });
+  const replayPair = await broker.confirmPairingOnDevice({ pairingId: createP.pairingId, secret: createP.secret, deviceNonce: phoneNonce, approved: true });
   check('pairingId 重复消费返回 PAIRING_ALREADY_CONSUMED，不重复创建设备也不带 token',
     replayPair.errorCode === 'PAIRING_ALREADY_CONSUMED' && !('token' in replayPair) && app.deviceRegistry.list().length === 1);
 

@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,9 @@ import { createSceneProfileManager } from './scene-profile-manager.mjs';
 import { createActionEngine } from './action-engine.mjs';
 import { clamp } from './protocol-v1.mjs';
 import { makeClient, MAX_MESSAGE_BYTES_DEFAULT } from './ws-codec.mjs';
+import { createPairingBroker } from './pairing-broker.mjs';
+import { createRelayClient } from './relay-client.mjs';
+import { createRateGuard } from './broker-rate-guard.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -38,6 +42,91 @@ const MIME = {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const CTL_ID_RE = /^ctl_[0-9a-f]{32}$/;
+const REVOCATION_STATUSES = new Set(['PERSISTED', 'PERSISTED_CONFIG_PENDING', 'REVOCATION_PERSIST_FAILED', 'NOT_FOUND']);
+
+function isLoopbackHostname(h) {
+  const s = String(h || '').toLowerCase();
+  return s === '127.0.0.1' || s === 'localhost' || s === '[::1]' || s === '::1';
+}
+
+/**
+ * F02 手机端 Relay 地址校验（纯函数，先于票据签发调用；唯一输入是 relayPublicUrl，绝不接触 relayLocalUrl）：
+ * 返回合法时的原字符串，非法返回 null。
+ */
+function validateRelayUrlForClient(relayUrl) {
+  if (typeof relayUrl !== 'string' || !relayUrl || relayUrl.trim() !== relayUrl) return null;
+  let u;
+  try { u = new URL(relayUrl); } catch { return null; }
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null;
+  if (u.pathname !== '/relay' || u.search || u.hash || u.username || u.password) return null;
+  if (!u.hostname) return null;
+  if (!isLoopbackHostname(u.hostname) && u.protocol !== 'wss:') return null;
+  return relayUrl;
+}
+
+/**
+ * F02 §八.4 跨进程内部验票客户端（供独立 Relay 进程 verifyAuth 使用）：
+ * 强制 loopback endpoint、Bearer INTERNAL_BROKER_SECRET、超时小于 Relay authVerifyTimeoutMs、任何通道故障 fail-closed 返回 AUTH_UNAVAILABLE。
+ */
+function createInternalBrokerRpcVerifyAuth({ endpointUrl, secret, timeoutMs = 2000 } = {}) {
+  const url = String(endpointUrl || '');
+  let u = null;
+  try { u = new URL(url); } catch { u = null; }
+  if (!u || u.protocol !== 'http:' || !isLoopbackHostname(u.hostname)) {
+    throw new Error('内部验票 RPC endpointUrl 必须是回环 http://127.0.0.1 或 localhost');
+  }
+  if (typeof secret !== 'string' || secret.length < 32) {
+    throw new Error('内部验票 RPC secret 必须 >=32 字符');
+  }
+  const timeout = Math.max(100, Math.min(10_000, Number(timeoutMs) || 2000));
+  return async (msg = {}) => {
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + secret },
+        body: JSON.stringify({
+          credential: msg.credential,
+          role: msg.role,
+          deviceId: msg.deviceId,
+          controllerId: msg.controllerId,
+        }),
+        signal: AbortSignal.timeout(timeout),
+      });
+      if (resp.status !== 200) return { ok: false, errorCode: 'AUTH_UNAVAILABLE' };
+      const data = await resp.json().catch(() => null);
+      if (!data || typeof data !== 'object' || typeof data.ok !== 'boolean') return { ok: false, errorCode: 'AUTH_UNAVAILABLE' };
+      if (!data.ok) return { ok: false, errorCode: String(data.errorCode || 'INVALID_CREDENTIAL') };
+      if (typeof data.controllerId !== 'string' || !data.controllerId || (data.role !== 'device' && data.role !== 'controller')) {
+        return { ok: false, errorCode: 'AUTH_UNAVAILABLE' };
+      }
+      return {
+        ok: true,
+        role: data.role,
+        ...(data.role === 'device' ? { deviceId: String(data.deviceId || '') } : {}),
+        controllerId: data.controllerId,
+      };
+    } catch {
+      return { ok: false, errorCode: 'AUTH_UNAVAILABLE' };
+    }
+  };
+}
+
+/**
+ * 限速 IP 键解析（防伪造 X-Real-IP）：仅当 trustProxy=true 且直连对端 socket 为回环（本机反代）时，
+ * 才采信语法合法的单个 IP 字面量 X-Real-IP（net.isIP 校验，拒绝多值/端口/任意字符串）；其余一律用 socket.remoteAddress。
+ */
+function resolveBrokerRateLimitIp({ remoteAddress, xRealIp, trustProxy } = {}) {
+  const remote = String(remoteAddress || '');
+  if (trustProxy === true && isLoopbackAddress(remote) && xRealIp !== undefined) {
+    const raw = String(Array.isArray(xRealIp) ? xRealIp[0] : xRealIp).trim();
+    if (raw.length > 0 && raw.length <= 64 && net.isIP(raw) !== 0) return raw;
+  }
+  return remote;
+}
+
+export { validateRelayUrlForClient, createInternalBrokerRpcVerifyAuth, resolveBrokerRateLimitIp };
+
 export function createSharedController(options = {}) {
   const dataDir = options.dataDir || path.join(ROOT_DIR, 'data');
   const pairCodeEnv = String(options.pairCodeEnv || '').trim();
@@ -45,8 +134,50 @@ export function createSharedController(options = {}) {
   const trustProxy = Boolean(options.trustProxy);
   const webDir = options.webDir || WEB_DIR;
 
+  // AP-6a F02 新增配置开关（全部默认关闭）
+  const brokerHttpEnabled = Boolean(options.brokerHttpEnabled);
+  const relayEnabled = Boolean(options.relayEnabled);
+  const relayLocalUrlOption = String(options.relayLocalUrl || '');
+  const relayPublicUrlOption = String(options.relayPublicUrl || '');
+  const internalBrokerSecret = String(options.internalBrokerSecret || '');
+  if (internalBrokerSecret && internalBrokerSecret.length < 32) {
+    throw new Error('internalBrokerSecret 若配置必须为 >=32 字符的随机密钥');
+  }
+  const revocationRetryIntervalMs = Math.max(100, Math.round(Number(options.revocationRetryIntervalMs) || 15_000));
+  const testFaultHooks = (options.testFaultHooks && typeof options.testFaultHooks === 'object') ? options.testFaultHooks : {};
+  const revocationsFile = path.join(dataDir, 'revocations.jsonl');
+
   const configStore = createConfigStore({ dataDir });
   configStore.load();
+
+  // 控制器持久身份：若 settings 已有合法 36 字符 ctl_ 则复用，否则预生成 36 字符 ctl_（新功能开启时启动强制落盘，失败拒启动）
+  const existingCtrlId = configStore.data.settings && configStore.data.settings.controllerId;
+  const localControllerId = CTL_ID_RE.test(String(existingCtrlId || ''))
+    ? String(existingCtrlId)
+    : ('ctl_' + crypto.randomBytes(16).toString('hex'));
+
+  // F02 撤销 WAL 与进程内硬拦截状态（只增不减 Set 绝不 delete）
+  const blockedDeviceIds = new Set();
+  const blockedTokenHashes = new Set();
+  const persistedRevocationKeys = new Set(); // `${id}:${tokenHash}` 防 WAL 重复行
+  const pendingPersistRevocations = new Map(); // deviceId -> { id, tokenHash, revokedAt }
+  const pendingConfigCleanIds = new Set();     // WAL 已持久但 config 镜像待清理的 deviceId
+  const lastKickSentAt = new Map();            // 防补踢风暴（同设备 3s 节流）
+  let walWriteQueue = Promise.resolve();
+  let securityDegraded = false;
+  let revocationRetryTimer = null;
+  let retryInFlightPromise = null;
+  let brokerSweepTimer = null;
+  let relayClient = null;
+  let internalRpcServer = null;
+  let internalRpcPort = null;
+  const bootSteps = [];
+  let walRestoredDone = false;
+  let httpListeningRecorded = false;
+  let revocationRestoredPerfMs = null;
+  let firstListenPerfMs = null;
+  let revocationRestoredAtMs = null;
+  let firstListenAtMs = null;
 
   const auditLog = createAuditLogger({ filePath: path.join(dataDir, 'audit.jsonl') });
   const deviceRegistry = createDeviceRegistry({ configStore });
@@ -104,6 +235,344 @@ export function createSharedController(options = {}) {
     audit: (kind, detail) => { void auditLog.log(kind, detail); },
   });
 
+  /* ---------------------------- F02 撤销持久化（WAL）、统一存活守卫与 Pairing Broker ---------------------------- */
+
+  function isDeviceActive(id) {
+    return Boolean(id) && !blockedDeviceIds.has(id) && Boolean(deviceRegistry.findById(id));
+  }
+
+  function findActiveDeviceByToken(token) {
+    if (!token || typeof token !== 'string') return null;
+    const tokenHash = sha(token);
+    if (blockedTokenHashes.has(tokenHash)) return null;
+    const dev = deviceRegistry.findByToken(token);
+    return dev && !blockedDeviceIds.has(dev.id) ? dev : null;
+  }
+
+  function parseWalRecordLine(line, lineNo) {
+    let obj;
+    try { obj = JSON.parse(line); } catch { throw new Error('REVOCATIONS_WAL_CORRUPT line=' + lineNo); }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj.v !== 1) {
+      throw new Error('REVOCATIONS_WAL_CORRUPT line=' + lineNo);
+    }
+    if (typeof obj.id !== 'string' || obj.id.length < 3 || obj.id.length > 64 || obj.id.includes(':')) {
+      throw new Error('REVOCATIONS_WAL_CORRUPT line=' + lineNo);
+    }
+    for (let i = 0; i < obj.id.length; i++) {
+      const code = obj.id.charCodeAt(i);
+      if (code <= 32 || code === 127) throw new Error('REVOCATIONS_WAL_CORRUPT line=' + lineNo);
+    }
+    if (typeof obj.tokenHash !== 'string' || !/^[0-9a-f]{64}$/.test(obj.tokenHash)) {
+      throw new Error('REVOCATIONS_WAL_CORRUPT line=' + lineNo);
+    }
+    if (typeof obj.revokedAt !== 'number' || !Number.isFinite(obj.revokedAt)) {
+      throw new Error('REVOCATIONS_WAL_CORRUPT line=' + lineNo);
+    }
+    return { v: 1, id: obj.id, tokenHash: obj.tokenHash, revokedAt: obj.revokedAt };
+  }
+
+  /** 同步恢复 WAL（零 await、零 save）：任何非 ENOENT 读取错误或任何非空坏行/部分写入残行均抛错拒启动 */
+  function restoreRevocationsFromDiskSync() {
+    let raw;
+    try {
+      raw = fs.readFileSync(revocationsFile, 'utf8');
+    } catch (e) {
+      if (e && e.code === 'ENOENT') raw = '';
+      else throw new Error('REVOCATIONS_WAL_READ_FAILED: ' + (e && e.code ? e.code : 'io'));
+    }
+    const lines = raw.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line === '' || line.trim() === '') continue; // 允许文件末尾换行产生的空串
+      const rec = parseWalRecordLine(line.endsWith('\r') ? line.slice(0, -1) : line, i + 1);
+      const k = rec.id + ':' + rec.tokenHash;
+      blockedDeviceIds.add(rec.id);
+      blockedTokenHashes.add(rec.tokenHash);
+      persistedRevocationKeys.add(k);
+    }
+    // 原地 splice 过滤 configStore.data.devices（保持原数组引用不变）
+    const devArr = configStore.data.devices;
+    if (Array.isArray(devArr)) {
+      for (let i = devArr.length - 1; i >= 0; i--) {
+        const d = devArr[i];
+        if (d && blockedDeviceIds.has(d.id)) devArr.splice(i, 1);
+      }
+    }
+    walRestoredDone = true;
+    bootSteps.push('wal_restored');
+    revocationRestoredPerfMs = performance.now();
+    revocationRestoredAtMs = Date.now();
+    if (typeof testFaultHooks.onWalRestored === 'function') {
+      testFaultHooks.onWalRestored();
+    }
+  }
+
+  async function appendRevocationRecordToDisk(rec) {
+    await fs.promises.mkdir(dataDir, { recursive: true });
+    const handle = await fs.promises.open(revocationsFile, 'a');
+    try {
+      await handle.writeFile(JSON.stringify(rec) + '\n', 'utf8');
+      await handle.sync(); // fsync 落盘后才算 journalPersisted
+    } finally {
+      await handle.close();
+    }
+  }
+
+  function enqueueWalAppend(rec) {
+    const run = async () => {
+      const key = rec.id + ':' + rec.tokenHash;
+      if (persistedRevocationKeys.has(key)) return true; // 队列内幂等去重，重试绝不产生重复行
+      if (typeof testFaultHooks.beforeWalAppend === 'function') await testFaultHooks.beforeWalAppend(rec);
+      await appendRevocationRecordToDisk(rec);
+      persistedRevocationKeys.add(key);
+      return true;
+    };
+    const p = walWriteQueue.then(run, run);
+    walWriteQueue = p.then(() => undefined, () => undefined);
+    return p;
+  }
+
+  function makeRevokeResult(ok, deviceId, journalPersisted, configCleaned, runtimeBlocked, revocationStatus, errorCode, detail) {
+    // 固定 8 键显式逐键构造（任何分支键集合完全相同）
+    return { ok, deviceId, journalPersisted, configCleaned, runtimeBlocked, revocationStatus, errorCode, detail };
+  }
+
+  function trySendKickNow(deviceId) {
+    let sent = false;
+    try {
+      if (relayClient && typeof relayClient.sendControl === 'function') {
+        sent = Boolean(relayClient.sendControl({ type: 'relay_kick_device', deviceId }));
+      }
+    } catch {
+      sent = false;
+    }
+    audit(sent ? 'device.revoke_kick_sent' : 'device.revoke_kick_deferred', 'deviceId=' + deviceId);
+    return sent;
+  }
+
+  function trySendKickThrottled(deviceId) {
+    const t = Date.now();
+    const prev = lastKickSentAt.get(deviceId) || 0;
+    if (t - prev < 3000) return false;
+    lastKickSentAt.set(deviceId, t);
+    return trySendKickNow(deviceId);
+  }
+
+  function disconnectDeviceClients(deviceId) {
+    const list = Array.from(connectionManager.deviceClients.values()).filter((c) => c && c.deviceId === deviceId);
+    for (const c of list) {
+      connectionManager.removeDeviceSocket(c); // 先从路由表摘除并结算该 socket 自己的 pending 为 UNKNOWN
+      try { c.sendJson({ type: 'error', detail: 'device_removed' }); } catch { /* ignore */ }
+      try { c.close(4412, 'device_revoked'); } catch { try { c.close(); } catch { /* ignore */ } }
+      c.closed = true; // 兜底确保离线（sendJson/close 已在 c.closed 为 false 时完成写入）
+    }
+  }
+
+  function scheduleRevocationRetry() {
+    if (revocationRetryTimer || stopped) return;
+    revocationRetryTimer = setInterval(() => {
+      if (stopped) return;
+      void retryPendingRevocationsNow();
+    }, revocationRetryIntervalMs);
+    revocationRetryTimer.unref?.();
+  }
+
+  function retryPendingRevocationsNow() {
+    if (retryInFlightPromise) return retryInFlightPromise;
+    retryInFlightPromise = (async () => {
+      let walRecoveredAny = false;
+      for (const [did, pending] of Array.from(pendingPersistRevocations.entries())) {
+        const rec = { v: 1, id: pending.id, tokenHash: pending.tokenHash, revokedAt: pending.revokedAt };
+        try {
+          await enqueueWalAppend(rec);
+          pendingPersistRevocations.delete(did);
+          blockedDeviceIds.add(rec.id);
+          blockedTokenHashes.add(rec.tokenHash);
+          deviceRegistry.remove(did);
+          pendingConfigCleanIds.add(did);
+          walRecoveredAny = true;
+          trySendKickNow(did);
+        } catch {
+          // 仍然写失败：保留在 pendingPersistRevocations 与 blocked* Set 中，下轮继续重试
+        }
+      }
+      if (pendingConfigCleanIds.size > 0 || walRecoveredAny) {
+        let cc = false;
+        try { cc = (await configStore.save()) === true; } catch { cc = false; }
+        if (cc) {
+          pendingConfigCleanIds.clear();
+          audit('device.revoke_config_cleaned', 'mirror cleaned');
+          broadcastState();
+        }
+      }
+      // 解除降级唯一判据：所有待落盘 WAL 记录均已成功 fsync
+      if (pendingPersistRevocations.size === 0 && securityDegraded) {
+        securityDegraded = false;
+        audit('security.degraded_recovered', 'wal retry succeeded');
+        broadcastState();
+      }
+      if (pendingPersistRevocations.size === 0 && pendingConfigCleanIds.size === 0 && revocationRetryTimer) {
+        clearInterval(revocationRetryTimer);
+        revocationRetryTimer = null;
+      }
+      return {
+        ok: pendingPersistRevocations.size === 0,
+        securityDegraded: Boolean(securityDegraded),
+        pendingPersistCount: pendingPersistRevocations.size,
+        configCleaned: pendingConfigCleanIds.size === 0,
+        diag: getRevocationDiagnostics(),
+      };
+    })().finally(() => { retryInFlightPromise = null; });
+    return retryInFlightPromise;
+  }
+
+  /** 统一撤销/移除设备入口（管理端 WS forgetDevice 与 HTTP /api/devices/revoke 共用） */
+  async function revokeAndRemoveDevice(id) {
+    const safeId = typeof id === 'string' ? id : '';
+    const dev = safeId ? deviceRegistry.findById(safeId) : null;
+
+    if (typeof id !== 'string' || !id) {
+      return makeRevokeResult(false, '', false, true, true, 'NOT_FOUND', 'DEVICE_NOT_FOUND', '设备不存在且无任何撤销拦截或待写记录，未执行写操作');
+    }
+
+    let rec = null;
+    if (dev) {
+      // 第 2 步：任何 await 之前同步原子加入硬拦截集 + 清理连接与票据
+      blockedDeviceIds.add(dev.id);
+      blockedTokenHashes.add(dev.tokenHash);
+      rec = { v: 1, id: dev.id, tokenHash: dev.tokenHash, revokedAt: Date.now() };
+      pendingPersistRevocations.set(dev.id, { id: rec.id, tokenHash: rec.tokenHash, revokedAt: rec.revokedAt });
+      disconnectDeviceClients(dev.id);
+      try { pairingBroker.revokeDeviceTickets(dev.id); } catch { /* ignore */ }
+    } else if (pendingPersistRevocations.has(id)) {
+      // 上次 WAL 写失败重试：记录用 map 中原记录（保留原 revokedAt），直接跳到第 3 步写 WAL
+      const p = pendingPersistRevocations.get(id);
+      rec = { v: 1, id: p.id, tokenHash: p.tokenHash, revokedAt: p.revokedAt };
+      blockedDeviceIds.add(p.id);
+      blockedTokenHashes.add(p.tokenHash);
+      disconnectDeviceClients(id);
+      try { pairingBroker.revokeDeviceTickets(id); } catch { /* ignore */ }
+    } else if (blockedDeviceIds.has(id)) {
+      // WAL 此前已 fsync 成功（pending 中无记录），执行幂等收尾
+      deviceRegistry.remove(id);
+      let cc = false;
+      try { cc = (await configStore.save()) === true; } catch { cc = false; }
+      trySendKickNow(id);
+      broadcastState();
+      if (cc) {
+        pendingConfigCleanIds.delete(id);
+        audit('device.revoke_persisted', 'deviceId=' + id + ' idempotent=1');
+        return makeRevokeResult(true, id, true, true, true, 'PERSISTED', null, '设备此前已持久撤销，本次为幂等返回');
+      }
+      pendingConfigCleanIds.add(id);
+      scheduleRevocationRetry();
+      audit('device.revoke_journal_ok_config_pending', 'deviceId=' + id + ' idempotent=1');
+      return makeRevokeResult(false, id, true, false, true, 'PERSISTED_CONFIG_PENDING', 'CONFIG_SYNC_PENDING', '撤销记录已持久化（重启不复活），主配置镜像同步清理待重试');
+    } else {
+      return makeRevokeResult(false, id, false, true, true, 'NOT_FOUND', 'DEVICE_NOT_FOUND', '设备不存在且无任何撤销拦截或待写记录，未执行写操作');
+    }
+
+    // 第 3 步：预写 WAL 并 fsync
+    let walOk = true;
+    try { await enqueueWalAppend(rec); } catch { walOk = false; }
+
+    // 第 4 步：按 WAL 结果二选一
+    if (walOk) {
+      pendingPersistRevocations.delete(id);
+      deviceRegistry.remove(id);
+      let configCleaned = false;
+      try { configCleaned = (await configStore.save()) === true; } catch { configCleaned = false; }
+      trySendKickNow(id);
+      broadcastState();
+      if (configCleaned) {
+        pendingConfigCleanIds.delete(id);
+        audit('device.revoke_persisted', 'deviceId=' + id);
+        return makeRevokeResult(true, id, true, true, true, 'PERSISTED', null, '撤销记录已写入 WAL 并完成 fsync，设备注册表与主配置已同步清理');
+      }
+      pendingConfigCleanIds.add(id);
+      scheduleRevocationRetry();
+      audit('device.revoke_journal_ok_config_pending', 'deviceId=' + id);
+      return makeRevokeResult(false, id, true, false, true, 'PERSISTED_CONFIG_PENDING', 'CONFIG_SYNC_PENDING', '撤销记录已持久化（重启不复活），主配置镜像同步清理待重试');
+    }
+
+    // WAL 写抛错：不回滚内存硬封锁，跳过 configStore.save()，固定 configCleaned:false，进入降级状态
+    deviceRegistry.remove(id); // 仅清内存对象，不写盘
+    trySendKickNow(id);
+    securityDegraded = true;
+    scheduleRevocationRetry();
+    audit('security.revocation_persist_failed', 'deviceId=' + id + ' code=REVOCATION_PERSIST_FAILED');
+    broadcastState();
+    logEvent('存储写失败，撤销仅在本进程生效，修复并重试落盘前请勿重启服务', 'error');
+    return makeRevokeResult(false, id, false, false, true, 'REVOCATION_PERSIST_FAILED', 'REVOCATION_PERSIST_FAILED', '撤销预写日志写入失败，已在本进程内硬封锁并进入降级保护状态，修复存储并完成重试落盘前请勿重启');
+  }
+
+  function getRevocationDiagnostics() {
+    return {
+      securityDegraded: Boolean(securityDegraded),
+      revocationRestoredPerfMs,
+      firstListenPerfMs,
+      revocationRestoredAtMs,
+      firstListenAtMs,
+      bootSteps: bootSteps.slice(),
+      pendingPersistCount: pendingPersistRevocations.size,
+      pendingConfigCleanCount: pendingConfigCleanIds.size,
+      blockedCount: blockedDeviceIds.size,
+    };
+  }
+
+  async function ensurePersistentControllerId() {
+    if (!configStore.data.settings || typeof configStore.data.settings !== 'object') {
+      configStore.data.settings = { publicUrl: '' };
+    }
+    if (configStore.data.settings.controllerId !== localControllerId) {
+      const prev = configStore.data.settings.controllerId;
+      configStore.data.settings.controllerId = localControllerId;
+      const saved = await configStore.save();
+      if (saved !== true) {
+        configStore.data.settings.controllerId = prev;
+        throw new Error('CONTROLLER_ID_PERSIST_FAILED');
+      }
+    }
+    return localControllerId;
+  }
+
+  /** 非回环传输安全判定（§一.4）：直接 TLS 或本机回环直连（带 x-forwarded-proto 时仅 trustProxy=true 且精确 https） */
+  function isTransportSecureForBroker(req) {
+    if (req && req.socket && req.socket.encrypted === true) return true;
+    const remote = req && req.socket ? req.socket.remoteAddress : '';
+    if (!isLoopbackAddress(remote)) return false;
+    const xfp = req.headers ? req.headers['x-forwarded-proto'] : undefined;
+    if (xfp !== undefined) {
+      if (trustProxy !== true) return false;
+      const v = Array.isArray(xfp) ? xfp.join(',') : String(xfp);
+      return v.trim().toLowerCase() === 'https';
+    }
+    return true;
+  }
+
+  function getConfiguredRelayPublicUrl() {
+    const fromSettings = configStore.data.settings && typeof configStore.data.settings.relayPublicUrl === 'string'
+      ? configStore.data.settings.relayPublicUrl
+      : '';
+    return (typeof relayPublicUrlOption === 'string' && relayPublicUrlOption !== '') ? relayPublicUrlOption : (fromSettings || '');
+  }
+
+  const pairingBroker = createPairingBroker({
+    configStore,
+    deviceRegistry,
+    audit: (kind, detail, extra) => { audit(kind, detail, extra); },
+    defaultControllerId: localControllerId,
+    strictControllerBinding: true,
+    tokenDeliveryMode: 'ecdh-envelope',
+    isDeviceAllowed: isDeviceActive,
+  });
+
+  const brokerHttpIpGuard = createRateGuard({ windowMs: 60_000, maxRequests: 20, maxFails: 10 });
+  const r1UnauthIpGuard = createRateGuard({ windowMs: 60_000, maxRequests: 100_000, maxFails: 10 });
+  const r1DeviceGuard = createRateGuard({ windowMs: 60_000, maxRequests: 12, maxFails: 12 });
+  const b1AdminGuard = createRateGuard({ windowMs: 60_000, maxRequests: 30, maxFails: 30 });
+  const internalRpcGuard = createRateGuard({ windowMs: 60_000, maxRequests: 240, maxFails: 20 });
+
   /* ---------------------------- 广播与日志 ---------------------------- */
 
   function broadcastToBrowsers(obj) {
@@ -127,6 +596,7 @@ export function createSharedController(options = {}) {
       devices: deviceRegistry.toPublic(connectionManager.getOnlineIdSet()),
       pairCode: pairing.code,
       pairExpiresAt: pairing.expiresAt,
+      securityDegraded: Boolean(securityDegraded),
       publicUrl: cfg.settings.publicUrl || '',
       apiToken: cfg.apiToken,
       macros: cfg.macros,
@@ -413,13 +883,19 @@ export function createSharedController(options = {}) {
         return;
       }
       case 'forgetDevice': {
-        const removed = deviceRegistry.remove(msg.id);
-        if (!removed) return;
-        await configStore.save();
-        const c = connectionManager.deviceClients.get(removed.id);
-        if (c) { c.sendJson({ type: 'error', detail: 'device_removed' }); c.close(); }
-        broadcastState();
-        logEvent(`已移除设备：${removed.name}`);
+        const targetId = String(msg.id || '');
+        const devBefore = deviceRegistry.findById(targetId);
+        const devName = devBefore ? devBefore.name : targetId;
+        const res = await revokeAndRemoveDevice(targetId);
+        if (res.revocationStatus === 'NOT_FOUND') return;
+        if (typeof client.sendJson === 'function') client.sendJson({ type: 'deviceRevokeResult', ...res });
+        if (res.revocationStatus === 'PERSISTED') {
+          logEvent(`已移除设备：${devName}（撤销已持久落盘）`);
+        } else if (res.revocationStatus === 'PERSISTED_CONFIG_PENDING') {
+          logEvent(`设备已安全撤销并写入 WAL（重启不复活），主配置同步清理待重试：${devName}`, 'error');
+        } else {
+          logEvent(`撤销写盘失败：${devName} 已在本进程硬封锁，但重启可能恢复，修复磁盘前请勿重启！`, 'error');
+        }
         return;
       }
       case 'newPairCode':
@@ -575,6 +1051,16 @@ export function createSharedController(options = {}) {
   /* ---------------------------- 设备 WS 消息 ---------------------------- */
 
   async function handleDeviceMessage(client, msg) {
+    // 首行存活守卫：已撤销设备的一切迟到 hello/ack/volume/pong 在进入 commandManager 前被拦截并断开
+    if (!client || !isDeviceActive(client.deviceId)) {
+      if (client) {
+        try { client.sendJson({ type: 'error', detail: 'device_removed' }); } catch { /* ignore */ }
+        try { client.close(4412, 'device_revoked'); } catch { try { client.close(); } catch { /* ignore */ } }
+        connectionManager.removeDeviceSocket(client);
+        client.closed = true;
+      }
+      return;
+    }
     const d = deviceRegistry.findById(client.deviceId);
     if (d) d.lastSeen = Date.now();
 
@@ -688,11 +1174,13 @@ export function createSharedController(options = {}) {
 
   /* ---------------------------- HTTP 处理 ---------------------------- */
 
-  function json(res, status, obj) {
+  function json(res, status, obj, extraHeaders = null) {
     try {
       if (res.writableEnded) return;
       const body = JSON.stringify(obj);
-      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+      const headers = { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) };
+      if (extraHeaders && typeof extraHeaders === 'object') Object.assign(headers, extraHeaders);
+      res.writeHead(status, headers);
       res.end(body);
     } catch { /* 连接已断开 */ }
   }
@@ -700,26 +1188,39 @@ export function createSharedController(options = {}) {
   function readJson(req, limit = 8192) {
     return new Promise((resolve) => {
       let size = 0;
+      let overflow = false;
+      let settled = false;
       const chunks = [];
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       req.on('data', (c) => {
+        if (overflow || settled) return;
         size += c.length;
-        if (size > limit) { resolve(null); try { req.destroy(); } catch { /* ignore */ } return; }
+        if (size > limit) {
+          overflow = true; // 丢弃缓冲并继续排空流，不立即 destroy socket，保证客户端能收到 400/413 JSON
+          chunks.length = 0;
+          return;
+        }
         chunks.push(c);
       });
       req.on('end', () => {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { resolve(null); }
+        if (overflow) { finish(null); return; }
+        try { finish(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { finish(null); }
       });
-      req.on('error', () => resolve(null));
-      req.on('close', () => resolve(null));
+      req.on('error', () => finish(null));
+      req.on('close', () => { if (overflow) finish(null); });
     });
   }
 
   function clientIpKey(req) {
-    if (trustProxy) {
-      const xri = String(req.headers['x-real-ip'] || '').trim();
-      if (xri) return xri.slice(0, 64);
-    }
-    return String(req.socket && req.socket.remoteAddress || '');
+    return resolveBrokerRateLimitIp({
+      remoteAddress: req && req.socket ? req.socket.remoteAddress : '',
+      xRealIp: req && req.headers ? req.headers['x-real-ip'] : undefined,
+      trustProxy,
+    });
   }
 
   function checkPairRateLimit(key) {
@@ -736,6 +1237,13 @@ export function createSharedController(options = {}) {
   }
 
   async function handlePairHttp(req, res) {
+    // F02 降级保护：仅在 securityDegraded=true 时暂停新增 6 位码配对（非降级态原行为 100% 不变）
+    if (securityDegraded) {
+      try { req.resume(); } catch { /* ignore */ }
+      audit('pair.degraded_blocked', 'securityDegraded=1');
+      json(res, 503, { ok: false, detail: '控制器处于存储降级保护状态，暂停新配对' });
+      return;
+    }
     const body = await readJson(req, 4096);
     if (!body) { json(res, 400, { ok: false, detail: '请求体不是合法 JSON' }); return; }
     const remote = clientIpKey(req);
@@ -779,6 +1287,225 @@ export function createSharedController(options = {}) {
     json(res, 200, { ok: true, deviceId: rec.id, token, name: rec.name, wsPath: '/device?token=' + encodeURIComponent(token) });
   }
 
+  /* ---------------------------- F02 P1/P2/R1 手机端接口与 B1/B2 管理端接口 ---------------------------- */
+
+  function jsonFail3(res, status, errorCode, detailText, extraHeaders = null) {
+    json(res, status, { ok: false, errorCode, detail: String(detailText || '') }, extraHeaders);
+  }
+
+  function getBearerDeviceToken(req) {
+    const auth = String((req.headers && req.headers.authorization) || '');
+    if (!auth.toLowerCase().startsWith('bearer ')) return '';
+    return auth.slice(7).trim();
+  }
+
+  function isPlainObject(v) {
+    return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  }
+
+  /** P1/P2 失败统一映射（§十.2：全部固定 3 键 { ok:false, errorCode, detail }） */
+  function sendPairBrokerFailure(res, result) {
+    const code = result && result.errorCode ? String(result.errorCode) : 'PAIRING_NOT_AVAILABLE';
+    const detailText = (result && typeof result.detail === 'string' && result.detail) ? result.detail : '请求被拒绝';
+    switch (code) {
+      case 'INVALID_DEVICE_NONCE':
+      case 'INVALID_CLIENT_PUBKEY':
+        jsonFail3(res, 400, code, detailText); return;
+      case 'CONFIRMATION_REQUIRED':
+        jsonFail3(res, 400, 'CONFIRMATION_REQUIRED', detailText); return;
+      case 'PAIRING_NOT_FOUND':
+      case 'PAIRING_SECRET_MISMATCH':
+        jsonFail3(res, 403, 'PAIRING_INVALID', '配对参数无效或凭证不正确'); return;
+      case 'PAIRING_EXPIRED':
+        jsonFail3(res, 410, 'PAIRING_EXPIRED', detailText); return;
+      case 'PAIRING_ALREADY_CONSUMED':
+        jsonFail3(res, 409, 'PAIRING_ALREADY_CONSUMED', detailText); return;
+      case 'PAIRING_NOT_AVAILABLE':
+      case 'DEVICE_BINDING_MISMATCH':
+      case 'PAIRING_LOCKED':
+        jsonFail3(res, 409, code, detailText); return;
+      case 'USER_REJECTED':
+        json(res, 200, { ok: false, errorCode: 'USER_REJECTED', detail: detailText }); return;
+      case 'PERSIST_FAILED':
+        jsonFail3(res, 500, 'PERSIST_FAILED', detailText); return;
+      case 'PAIRING_CAPACITY':
+      case 'TICKET_CAPACITY':
+        jsonFail3(res, 503, 'CAPACITY_EXHAUSTED', detailText, { 'retry-after': '30' }); return;
+      default:
+        jsonFail3(res, 400, 'BAD_REQUEST', '请求参数不被接受'); return;
+    }
+  }
+
+  function pairFieldsTypeOk(body, kind) {
+    const strFields = kind === 'begin'
+      ? ['pairingId', 'secret', 'deviceNonce', 'clientPubKey', 'deviceName', 'model', 'platform']
+      : ['pairingId', 'secret', 'deviceNonce'];
+    for (const k of strFields) {
+      if (body[k] !== undefined && typeof body[k] !== 'string') return false;
+    }
+    if (kind === 'confirm' && body.approved !== undefined && typeof body.approved !== 'boolean') return false;
+    return true;
+  }
+
+  function isPairBrokerSecurityFailure(code) {
+    return code === 'INVALID_DEVICE_NONCE' || code === 'INVALID_CLIENT_PUBKEY'
+      || code === 'PAIRING_NOT_FOUND' || code === 'PAIRING_SECRET_MISMATCH' || code === 'PAIRING_INVALID'
+      || code === 'DEVICE_BINDING_MISMATCH' || code === 'PAIRING_LOCKED' || code === 'CONFIRMATION_REQUIRED';
+  }
+
+  /** P1/P2 结果记账：每请求恰好一次 check；若本次记账越过 maxRequests/maxFails 则本次响应改写为 429 */
+  function finishPairBrokerHttp(req, res, ipKey, isSecurityFailure, sendBusinessResponse) {
+    const rec = brokerHttpIpGuard.check(ipKey, isSecurityFailure);
+    if (!rec.allowed) {
+      jsonFail3(res, 429, 'RATE_LIMITED', '请求过于频繁', { 'retry-after': String(Math.max(1, rec.retryAfterSec)) });
+      return;
+    }
+    sendBusinessResponse();
+  }
+
+  async function handleBrokerBeginHttp(req, res) {
+    if (!isTransportSecureForBroker(req)) {
+      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS'); return;
+    }
+    const ipKey = clientIpKey(req);
+    const rl = brokerHttpIpGuard.peek(ipKey);
+    if (!rl.allowed) { jsonFail3(res, 429, 'RATE_LIMITED', '请求过于频繁', { 'retry-after': String(Math.max(1, rl.retryAfterSec)) }); return; }
+    if (securityDegraded) {
+      try { req.resume(); } catch { /* ignore */ }
+      finishPairBrokerHttp(req, res, ipKey, false, () => {
+        jsonFail3(res, 503, 'DEGRADED_MODE', '控制器处于存储降级保护状态，暂停新配对');
+      });
+      return;
+    }
+    const body = await readJson(req, 4096);
+    if (!isPlainObject(body) || !pairFieldsTypeOk(body, 'begin')) {
+      finishPairBrokerHttp(req, res, ipKey, false, () => {
+        jsonFail3(res, 400, 'BAD_REQUEST', '请求体不是合法 JSON 或字段类型非法');
+      });
+      return;
+    }
+    const r = pairingBroker.beginPairingOnDevice({
+      pairingId: body.pairingId,
+      secret: body.secret,
+      deviceNonce: body.deviceNonce,
+      deviceName: body.deviceName,
+      model: body.model,
+      platform: body.platform,
+      clientPubKey: body.clientPubKey,
+    });
+    if (!r.ok) {
+      finishPairBrokerHttp(req, res, ipKey, isPairBrokerSecurityFailure(r.errorCode), () => sendPairBrokerFailure(res, r));
+      return;
+    }
+    finishPairBrokerHttp(req, res, ipKey, false, () => {
+      json(res, 200, { ok: true, status: r.status, pairingId: r.pairingId, expiresAt: r.expiresAt });
+    });
+  }
+
+  async function handleBrokerConfirmHttp(req, res) {
+    if (!isTransportSecureForBroker(req)) {
+      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS'); return;
+    }
+    const ipKey = clientIpKey(req);
+    const rl = brokerHttpIpGuard.peek(ipKey);
+    if (!rl.allowed) { jsonFail3(res, 429, 'RATE_LIMITED', '请求过于频繁', { 'retry-after': String(Math.max(1, rl.retryAfterSec)) }); return; }
+    if (securityDegraded) {
+      try { req.resume(); } catch { /* ignore */ }
+      finishPairBrokerHttp(req, res, ipKey, false, () => {
+        jsonFail3(res, 503, 'DEGRADED_MODE', '控制器处于存储降级保护状态，暂停新配对');
+      });
+      return;
+    }
+    const body = await readJson(req, 4096);
+    if (!isPlainObject(body) || !pairFieldsTypeOk(body, 'confirm')) {
+      finishPairBrokerHttp(req, res, ipKey, false, () => {
+        jsonFail3(res, 400, 'BAD_REQUEST', '请求体不是合法 JSON 或字段类型非法');
+      });
+      return;
+    }
+    const r = await pairingBroker.confirmPairingOnDevice({
+      pairingId: body.pairingId,
+      secret: body.secret,
+      deviceNonce: body.deviceNonce,
+      approved: body.approved,
+    });
+    if (!r.ok) {
+      finishPairBrokerHttp(req, res, ipKey, isPairBrokerSecurityFailure(r.errorCode), () => sendPairBrokerFailure(res, r));
+      return;
+    }
+    finishPairBrokerHttp(req, res, ipKey, false, () => {
+      json(res, 200, {
+        ok: true,
+        pairingId: r.pairingId,
+        deviceId: r.deviceId,
+        deviceName: r.deviceName,
+        controllerId: r.controllerId,
+        tokenEnvelope: r.tokenEnvelope,
+        claimWindowExpiresAt: r.claimWindowExpiresAt,
+        reusedEnvelope: Boolean(r.reusedEnvelope),
+      });
+    });
+  }
+
+  /** R1 换票：固定十步顺序（先验 URL 后签票；成功固定 6 键含 ok，失败固定 3 键；绝不引用 relayLocalUrl） */
+  async function handleRelayTicketHttp(req, res) {
+    if (!isTransportSecureForBroker(req)) {
+      jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环安全配对与换票必须使用 HTTPS/WSS'); return;
+    }
+    const ipKey = clientIpKey(req);
+    // 第 3 步：未认证 IP 失败桶只读预检（peek 不计数；仅认证失败用 check(ipKey, true) 记账）
+    const preIp = r1UnauthIpGuard.peek(ipKey);
+    if (!preIp.allowed) {
+      jsonFail3(res, 429, 'RATE_LIMITED', '请求过于频繁', { 'retry-after': String(Math.max(1, preIp.retryAfterSec)) }); return;
+    }
+    const body = await readJson(req, 4096);
+    if (!isPlainObject(body)) {
+      jsonFail3(res, 400, 'BAD_REQUEST', '请求体不是合法 JSON'); return;
+    }
+    const bearer = getBearerDeviceToken(req);
+    const dev = findActiveDeviceByToken(bearer);
+    if (!dev) {
+      const fR = r1UnauthIpGuard.check(ipKey, true);
+      if (!fR.allowed) {
+        jsonFail3(res, 429, 'RATE_LIMITED', '认证失败过于频繁', { 'retry-after': String(Math.max(1, fR.retryAfterSec)) }); return;
+      }
+      jsonFail3(res, 401, 'UNAUTHORIZED', '设备凭证无效或已被撤销'); return;
+    }
+    if (body.deviceId !== undefined && body.deviceId !== null && body.deviceId !== '') {
+      if (typeof body.deviceId !== 'string' || String(body.deviceId) !== dev.id) {
+        jsonFail3(res, 403, 'IDENTITY_MISMATCH', '设备身份与票据凭证不匹配'); return;
+      }
+    }
+    const rlDev = r1DeviceGuard.check(dev.id, false);
+    if (!rlDev.allowed) {
+      jsonFail3(res, 429, 'RATE_LIMITED', '设备换票频率超限', { 'retry-after': String(Math.max(1, rlDev.retryAfterSec)) }); return;
+    }
+    // 第 8 步：只读 relayPublicUrl 并校验（在 issueDeviceTicket 之前！）
+    const relayUrlRaw = getConfiguredRelayPublicUrl();
+    const validatedRelayUrl = validateRelayUrlForClient(relayUrlRaw);
+    if (!validatedRelayUrl) {
+      jsonFail3(res, 503, 'RELAY_NOT_CONFIGURED', '手机可用的 Relay 接入地址未配置或无效', { 'retry-after': '30' }); return;
+    }
+    // 第 9 步：签票（通过 pairingBroker 对象属性调用便于测试 spy）
+    let r;
+    try { r = await pairingBroker.issueDeviceTicket({ deviceId: dev.id }); } catch { r = { ok: false, errorCode: 'TICKET_CAPACITY' }; }
+    if (!r || !r.ok) {
+      if (r && r.errorCode === 'DEVICE_NOT_FOUND') {
+        jsonFail3(res, 409, 'DEVICE_NOT_FOUND', '设备记录不可用'); return;
+      }
+      jsonFail3(res, 503, 'CAPACITY_EXHAUSTED', '票据服务繁忙', { 'retry-after': '30' }); return;
+    }
+    // 第 10 步：显式逐键构造固定 6 键（禁止 spread）
+    json(res, 200, {
+      ok: true,
+      deviceId: r.deviceId,
+      controllerId: r.controllerId,
+      relayTicket: r.relayTicket,
+      expiresAt: r.expiresAt,
+      relayUrl: validatedRelayUrl,
+    });
+  }
+
   async function handleHttp(plane, req, res) {
     let url;
     try {
@@ -790,10 +1517,15 @@ export function createSharedController(options = {}) {
     const pathname = url.pathname;
 
     try {
-      // D-07：设备面监听硬白名单，任何管理路由（包括 /api/command 带有效 token）一律拒绝
+      // D-07：设备面监听硬白名单；brokerHttpEnabled=true 时仅条件放行 P1/P2/R1（各自内部先过传输门禁与限速）
       if (plane === 'device') {
         if (pathname === '/health' && req.method === 'GET') { json(res, 200, { ok: true }); return; }
         if (pathname === '/api/pair' && req.method === 'POST') { await handlePairHttp(req, res); return; }
+        if (brokerHttpEnabled && req.method === 'POST') {
+          if (pathname === '/api/pair/broker/begin') { await handleBrokerBeginHttp(req, res); return; }
+          if (pathname === '/api/pair/broker/confirm') { await handleBrokerConfirmHttp(req, res); return; }
+          if (pathname === '/api/relay-ticket') { await handleRelayTicketHttp(req, res); return; }
+        }
         json(res, 403, { ok: false, detail: '设备面监听仅开放配对与设备接入' });
         return;
       }
@@ -815,6 +1547,13 @@ export function createSharedController(options = {}) {
         return;
       }
 
+      // P1/P2/R1：brokerHttpEnabled=true 时在通用 /api/ 块之前挂载（各自内部 readJson(4096) 仅一次，避免二次读流）
+      if (brokerHttpEnabled && req.method === 'POST') {
+        if (pathname === '/api/pair/broker/begin') { await handleBrokerBeginHttp(req, res); return; }
+        if (pathname === '/api/pair/broker/confirm') { await handleBrokerConfirmHttp(req, res); return; }
+        if (pathname === '/api/relay-ticket') { await handleRelayTicketHttp(req, res); return; }
+      }
+
       if (pathname === '/api/ws-ticket') {
         if (req.method !== 'POST') { json(res, 405, { ok: false, detail: '请使用 POST' }); return; }
         if (!canIssueWsTicket(req)) {
@@ -832,6 +1571,46 @@ export function createSharedController(options = {}) {
         const body = req.method === 'POST' ? await readJson(req, 8192) : {};
         if (!body && req.method === 'POST') { json(res, 400, { ok: false, detail: '请求体不是合法 JSON' }); return; }
         if (!checkApiToken(req, body && body.token)) { json(res, 401, { ok: false, detail: '缺少或错误的 x-api-token' }); return; }
+
+        // B1/B2 与设备撤销管理接口：仅在通过 apiToken 鉴权后、复用已解析 body（绝不二次 readJson）
+        if (pathname === '/api/devices/revoke' && req.method === 'POST') {
+          const r = await revokeAndRemoveDevice(String(body.deviceId || body.id || ''));
+          json(res, 200, r);
+          return;
+        }
+
+        if (brokerHttpEnabled && req.method === 'POST' && pathname === '/api/pair/broker/create') {
+          if (!isTransportSecureForBroker(req)) {
+            jsonFail3(res, 403, 'HTTPS_REQUIRED', '非回环管理配对必须使用 HTTPS'); return;
+          }
+          if (securityDegraded) {
+            jsonFail3(res, 503, 'DEGRADED_MODE', '控制器处于存储降级保护状态，暂停新配对'); return;
+          }
+          const rlB1 = b1AdminGuard.check(clientIpKey(req), false);
+          if (!rlB1.allowed) {
+            jsonFail3(res, 429, 'RATE_LIMITED', '请求过于频繁', { 'retry-after': String(Math.max(1, rlB1.retryAfterSec)) }); return;
+          }
+          const c = pairingBroker.createPairing({
+            controllerId: localControllerId,
+            deviceNameHint: body.deviceNameHint || body.name || '',
+            modelHint: body.modelHint || '',
+            ...(body.ttlMs !== undefined ? { ttlMs: body.ttlMs } : {}),
+          });
+          if (!c.ok) {
+            if (c.errorCode === 'PAIRING_CAPACITY') jsonFail3(res, 503, 'CAPACITY_EXHAUSTED', '配对会话容量已满', { 'retry-after': '30' });
+            else jsonFail3(res, 400, 'BAD_REQUEST', '创建配对失败');
+            return;
+          }
+          json(res, 200, { ok: true, pairingId: c.pairingId, secret: c.secret, expiresAt: c.expiresAt, controllerId: c.controllerId });
+          return;
+        }
+
+        if (brokerHttpEnabled && req.method === 'POST' && pathname === '/api/pair/broker/inspect') {
+          const info = pairingBroker.inspectPairing(String(body.pairingId || ''));
+          if (!info) { json(res, 404, { ok: false, detail: '配对请求不存在' }); return; }
+          json(res, 200, { ok: true, pairing: info });
+          return;
+        }
 
         if (pathname === '/api/status') {
           const s = publicState();
@@ -1030,7 +1809,7 @@ export function createSharedController(options = {}) {
         const bearer = getHeaderToken(req); // Authorization Bearer 优先（避免 query token 进日志）
         const queryToken = url.searchParams.get('token') || '';
         const token = bearer || queryToken;
-        const dev = deviceRegistry.findByToken(token);
+        const dev = findActiveDeviceByToken(token);
         if (!dev) {
           rejectUpgrade(socket, 401, 'Unauthorized');
           return;
@@ -1081,10 +1860,92 @@ export function createSharedController(options = {}) {
   function listenHttp(server, port, host) {
     return new Promise((resolve, reject) => {
       const onError = (err) => { server.off('listening', onListen); reject(err); };
-      const onListen = () => { server.off('error', onError); resolve(server.address()); };
+      const onListen = () => {
+        server.off('error', onError);
+        if (!httpListeningRecorded) {
+          httpListeningRecorded = true;
+          bootSteps.push('http_listening');
+          firstListenPerfMs = performance.now();
+          firstListenAtMs = Date.now();
+        }
+        resolve(server.address());
+      };
       server.once('error', onError);
       server.once('listening', onListen);
       server.listen(port, host);
+    });
+  }
+
+  /** 内部跨进程验票 RPC server（仅 INTERNAL_BROKER_SECRET 配置时启用；必须 WAL 恢复完成后才启动监听） */
+  function startInternalRpcServer() {
+    if (!internalBrokerSecret) return Promise.resolve(null);
+    internalRpcServer = http.createServer((req, res) => {
+      void (async () => {
+        try {
+          const u = new URL(req.url || '/', 'http://127.0.0.1');
+          if (u.pathname !== '/internal/broker/verify-relay-ticket' || req.method !== 'POST') {
+            json(res, 404, { ok: false, errorCode: 'NOT_FOUND' }); return;
+          }
+          const ip = String((req.socket && req.socket.remoteAddress) || '');
+          if (!isLoopbackAddress(ip)) {
+            json(res, 403, { ok: false, errorCode: 'FORBIDDEN' }); return;
+          }
+          const rl = internalRpcGuard.peek(ip);
+          if (!rl.allowed) {
+            json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, rl.retryAfterSec)) }); return;
+          }
+          const authHeader = String(req.headers.authorization || '');
+          const given = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+          const okSecret = timingSafeEq(sha(given), sha(internalBrokerSecret));
+          if (!okSecret) {
+            const fr = internalRpcGuard.check(ip, true);
+            if (!fr.allowed) { json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, fr.retryAfterSec)) }); return; }
+            json(res, 401, { ok: false, errorCode: 'UNAUTHORIZED' }); return;
+          }
+          const okRl = internalRpcGuard.check(ip, false);
+          if (!okRl.allowed) { json(res, 429, { ok: false, errorCode: 'RATE_LIMITED' }, { 'retry-after': String(Math.max(1, okRl.retryAfterSec)) }); return; }
+          const body = await readJson(req, 4096);
+          if (!isPlainObject(body) || typeof body.credential !== 'string' || !body.credential || typeof body.role !== 'string') {
+            json(res, 400, { ok: false, errorCode: 'BAD_REQUEST' }); return;
+          }
+          let r;
+          try {
+            r = pairingBroker.verifyRelayTicket({
+              credential: body.credential, role: body.role,
+              deviceId: body.deviceId, controllerId: body.controllerId,
+            });
+          } catch {
+            json(res, 500, { ok: false, errorCode: 'INTERNAL_ERROR' }); return;
+          }
+          // 业务接受/拒绝统一 HTTP 200；通道/鉴权故障才用 4xx/5xx
+          if (r && r.ok) {
+            json(res, 200, {
+              ok: true, role: r.role,
+              ...(r.role === 'device' ? { deviceId: r.deviceId } : {}),
+              controllerId: r.controllerId,
+            });
+          } else {
+            json(res, 200, { ok: false, errorCode: (r && r.errorCode) || 'INVALID_CREDENTIAL' });
+          }
+        } catch {
+          json(res, 500, { ok: false, errorCode: 'INTERNAL_ERROR' });
+        }
+      })();
+    });
+    internalRpcServer.on('connection', (sock) => {
+      sock.setNoDelay(true);
+    });
+    servers.push(internalRpcServer);
+    return new Promise((resolve, reject) => {
+      const onErr = (err) => { internalRpcServer.off('listening', onOk); reject(err); };
+      const onOk = () => {
+        internalRpcServer.off('error', onErr);
+        internalRpcPort = internalRpcServer.address().port;
+        resolve(internalRpcPort);
+      };
+      internalRpcServer.once('error', onErr);
+      internalRpcServer.once('listening', onOk);
+      internalRpcServer.listen(0, '127.0.0.1');
     });
   }
 
@@ -1100,9 +1961,26 @@ export function createSharedController(options = {}) {
   }
 
   async function start() {
-    // 首次持久化在 listen 前完成，保证 PF_READY 输出后 config.json 一定存在可读
+    if (walRestoredDone) throw new Error('shared-controller start() 不可重复调用');
+
+    // 第 1 步（严格最前，先于任何 configStore.save / listenHttp / relayClient / 定时器）：
+    // 可选测试慢恢复钩子（在 listen 之前 await）→ 同步恢复撤销 WAL
+    if (typeof testFaultHooks.beforeWalRestore === 'function') {
+      await testFaultHooks.beforeWalRestore();
+    }
+    restoreRevocationsFromDiskSync();
+
+    // 第 2 步：首次持久化（把已同步过滤的干净 devices 镜像写回 config.json，原现有行为）
     const saved = await configStore.save();
     if (!saved) console.warn('[config] 启动初始配置写入失败（继续启动但配置持久化不可用）');
+
+    // 新功能开启时强制持久 controllerId 落盘（写盘失败 fail-closed 抛错，绝不 listen）
+    if (brokerHttpEnabled || relayEnabled) {
+      await ensurePersistentControllerId();
+    }
+
+    // 内部跨进程验票 RPC：必须在 WAL 恢复之后、公共 listen 之前开放
+    await startInternalRpcServer();
 
     if (options.wantAdb) adbBackend.refreshAdb();
     if (pairCodeEnv) console.warn('[config] 警告：已设置 PAIR_CODE 固定配对码（绕过有效期），仅限本地隔离测试使用，正式部署请勿设置');
@@ -1119,6 +1997,7 @@ export function createSharedController(options = {}) {
       devicePort = deviceAddr.port;
     }
 
+    // 第 4 步：心跳、Broker sweep 与 relay-client 出站隧道全部在 WAL 恢复与本地监听完成之后启动
     heartbeatTimer = setInterval(() => {
       const now = Date.now();
       for (const c of connectionManager.deviceClients.values()) {
@@ -1133,14 +2012,43 @@ export function createSharedController(options = {}) {
     }, 15000);
     heartbeatTimer.unref?.();
 
+    brokerSweepTimer = setInterval(() => {
+      try { pairingBroker.sweep(); } catch { /* ignore */ }
+    }, 30_000);
+    brokerSweepTimer.unref?.();
+
+    if (relayEnabled) {
+      const getLocalRelayUrl = () => {
+        const sUrl = configStore.data.settings && typeof configStore.data.settings.relayLocalUrl === 'string'
+          ? configStore.data.settings.relayLocalUrl : '';
+        return (sUrl || relayLocalUrlOption || '');
+      };
+      if (getLocalRelayUrl()) {
+        relayClient = createRelayClient({
+          getUrl: getLocalRelayUrl, // 电脑侧隧道只读 relayLocalUrl，与 R1 下发手机的 relayPublicUrl 完全分离
+          getCredential: async () => {
+            const t = pairingBroker.issueControllerTicket({ controllerId: localControllerId });
+            return t && t.ok ? t.relayTicket : '';
+          },
+          controllerId: localControllerId,
+          bridge: relayBridge,
+        });
+        await relayClient.start();
+      }
+    }
+
     return { port: mgmtAddr.port, devicePort };
   }
 
   async function stop() {
     if (stopped) return;
     stopped = true;
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (brokerSweepTimer) { clearInterval(brokerSweepTimer); brokerSweepTimer = null; }
+    if (revocationRetryTimer) { clearInterval(revocationRetryTimer); revocationRetryTimer = null; }
     stopAuto('服务退出', true);
+    // 先停出站隧道防重连风暴，再关闭本地监听与残余连接，最后 flush config 镜像队列
+    if (relayClient) { try { await relayClient.stop(); } catch { /* ignore */ } }
     for (const s of servers) {
       try { s.close(); } catch { /* ignore */ }
       try { s.closeAllConnections?.(); } catch { /* ignore */ }
@@ -1148,12 +2056,20 @@ export function createSharedController(options = {}) {
     for (const c of Array.from(connectionManager.browserClients)) { try { c.close(); } catch { /* ignore */ } }
     for (const c of Array.from(connectionManager.deviceClients.values())) { try { c.close(); } catch { /* ignore */ } }
     await configStore.flush();
+    try { await auditLog.flush(); } catch { /* ignore */ }
   }
 
-  /* ---------------------------- U4b Relay 隧道虚拟设备桥（纯附加，不改直连路径） ---------------------------- */
+  /* ---------------------------- U4b Relay 隧道虚拟设备桥（接入统一撤销/存活守卫） ---------------------------- */
 
   function attachVirtualDevice(vClient) {
     if (!vClient || !vClient.deviceId || stopped) return;
+    if (!isDeviceActive(vClient.deviceId)) {
+      // 已撤销或未授权设备：绝不挂入 deviceClients，立即关闭并趁隧道在线补发 kick（3s 节流防刷）
+      trySendKickThrottled(vClient.deviceId);
+      try { if (typeof vClient.close === 'function') vClient.close(); } catch { /* ignore */ }
+      vClient.closed = true;
+      return;
+    }
     connectionManager.addDeviceSocket(vClient, vClient.deviceId);
     const d = deviceRegistry.findById(vClient.deviceId);
     const v = stateManager.getVolumeFor(vClient.deviceId, { volume: 8, maxVolume: 15 });
@@ -1164,7 +2080,15 @@ export function createSharedController(options = {}) {
   }
 
   function handleVirtualDeviceMessage(vClient, msg) {
-    if (!vClient || vClient.closed || !msg || typeof msg !== 'object') return Promise.resolve();
+    if (!vClient || !isDeviceActive(vClient.deviceId)) {
+      if (vClient && vClient.deviceId) {
+        trySendKickThrottled(vClient.deviceId);
+        try { if (typeof vClient.close === 'function') vClient.close(); } catch { /* ignore */ }
+        vClient.closed = true;
+      }
+      return Promise.resolve();
+    }
+    if (vClient.closed || !msg || typeof msg !== 'object') return Promise.resolve();
     vClient.lastSeen = Date.now(); // 虚拟客户端没有底层 socket feed，由桥显式刷新活跃时间供心跳判断
     return handleDeviceMessage(vClient, msg);
   }
@@ -1198,6 +2122,14 @@ export function createSharedController(options = {}) {
     sceneProfileManager,
     actionEngine,
     relayBridge,
+    pairingBroker,
+    revokeAndRemoveDevice,
+    retryPendingRevocationsNow,
+    getRevocationDiagnostics,
+    isTransportSecureForBroker,
+    get relayClient() { return relayClient; },
+    get localControllerId() { return localControllerId; },
+    get internalRpcPort() { return internalRpcPort; },
   };
 }
 
