@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { startIsolatedServer, launchChromePage, findChromeBinary, ROOT } from './test-helpers.mjs';
+import { startIsolatedServer, launchChromePage, waitForPage, findChromeBinary, ROOT } from './test-helpers.mjs';
 import { createSharedController } from '../src/shared-controller.mjs';
 import { isPrivateLanIPv4 } from '../src/connection-manager.mjs';
 
@@ -147,7 +147,11 @@ async function main() {
     })();`,
   });
   await send('Page.reload', { ignoreCache: true });
-  await sleep(1600);
+  // 轮询等应用脚本完成首屏渲染（有界等待，超时后仍由下方断言判定，不掩盖真实缺陷）：固定 sleep 在慢机器上会导致 F08 误报。
+  await waitForPage(chromeHandle,
+    "document.readyState === 'complete' && !!window.PF && !!document.querySelector('#pairQr') && /^data:image\\//.test(document.querySelector('#pairQr').src || '')",
+    { timeoutMs: 12000 });
+  await sleep(200);
 
   // 1) 默认 legacy + 96 旧 DOM ID + 默认 QR 与基线公式逐字节一致
   const init = await pageEval(`(async () => {

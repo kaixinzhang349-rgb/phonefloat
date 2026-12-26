@@ -4,7 +4,9 @@
 
 > 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议） · **[给电脑 AI 一键部署：复制话术/丢链接（豆包工作、WorkBuddy）](docs/AI-SETUP-PROMPT.md)**
 
-**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**15 Node test scripts, 565 assertions, 0 FAIL**, including onboarding/pairing UX browser tests, real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**16 Node test scripts, 589 assertions, 0 FAIL**, including onboarding/pairing UX browser tests, real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+
+> **第一次用？** 看 [docs/快速上手.md](docs/快速上手.md)（5 分钟三步：启动电脑端 → 手机装 App → 扫码配对）。不想装 Node：执行 `npm run package:win` 生成 Windows 免 Node 整合包，解压后双击 `Start-PhoneFloat.cmd` 即可。
 
 ## 新手一键链接配置与 AI 助手分享（v0.2.4）
 
@@ -187,6 +189,12 @@ npm run verify:tailscale -- --url https://<电脑名>.ts.net:8443 --data-dir dat
 
 如需在无其它在线设备时做模拟手机全链路验收，可追加 `--full-pair`：会真实完成配对、WSS 连接和指令 ACK，然后自动撤销并删除模拟设备。此项是**模拟器验证，不等于 Android 真机验收**；这些实时组网脚本不纳入隔离的 `test:all`。
 
+### Windows 免 Node 整合包、开机自启与状态命令
+
+- **生成整合包**（在装有 Node 22+ 的 Windows 上执行）：`npm run package:win` → 生成 `dist/PhoneFloat-win-x64/` 与 `dist/PhoneFloat-win-x64.zip`（含 SHA-256）。包内自带 `node.exe`、服务端、`使用说明.md`（即 `docs/快速上手.md`）以及双击入口 `Start-PhoneFloat.cmd` / `Stop-PhoneFloat.cmd` / `Status-PhoneFloat.cmd` / `Install-Startup.cmd` / `Remove-Startup.cmd`。解压后双击 `Start-PhoneFloat.cmd` 即可，电脑无需安装 Node 与 npm。
+- **开机自启**：`npm run autostart:install`（或双击 `Install-Startup.cmd`）会在当前用户「启动」文件夹写入 `PhoneFloat-Tailscale.vbs`，登录 Windows 后隐藏窗口自动执行 `start:tailscale` 流程（启动前会等待 Tailscale 就绪）；`npm run autostart:uninstall`（或 `Remove-Startup.cmd`）可移除。
+- **状态 / 停止**：`npm run status:tailscale`（双击 `Status-PhoneFloat.cmd`）显示服务 PID、健康检查、Tailscale 状态、配对地址与开机自启是否安装；`npm run stop:tailscale`（双击 `Stop-PhoneFloat.cmd`）只停止 PhoneFloat 服务并保留 Tailscale Serve 配置，再次 `start:tailscale` 即恢复。
+
 ### VPS + FRP + Nginx 方案（可选）
 
 > ⚠️ **不要把 `server.mjs` 的 5173 端口直接暴露公网**：`/`、`/ws` 与 `/api/*` 管理面只允许本机回环访问（`/api/*` 有 `apiToken` 鉴权，`/ws` 自 B 阶段起也要求一次性 ticket 或 token 与同源 Origin 校验，`/` 本身无登录）。公网入口**只反代 `POST /api/pair` 和 `/device` 两个路径**（下面 Nginx 示例已按这个限制配置）。
@@ -248,7 +256,7 @@ docker compose logs -f phonefloat
 - `deploy/frps.toml`、`deploy/frpc.toml`、`deploy/nginx-phonefloat.conf` 是跨网入口模板：frps 必须 `proxyBindAddr="127.0.0.1"` + `auth.token`，Nginx 只放行 `POST /api/pair` 与 `/device`（其余 403），TLS 证书用 Let's Encrypt 等自备。
 - 免服务器替代：`tools/start-tailscale-windows.ps1` + `tools/tailscale-verify.mjs` 提供 Tailscale Serve 组网内 HTTPS 启动与验收；ZeroTier 等其它组网也需另配受信 HTTPS，不使用 CGNAT 明文直连。
 - CI 在 `.github/workflows/ci.yml`（每次 push / PR 触发），含两个独立并行门禁 job：
-  - `node-tests`（Ubuntu + Node 22）：显式跑完全部 **15 个 Node 测试脚本**（`device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`、scene 三件套、`onboarding-ui-test`、`pairing-broker-test`、`relay-test`、`broker-http-test`、`broker-qr-ui-test`、`android-wiring-static-test`、`media-integration-test`、`ap5-integration-test`；checkout `fetch-depth: 0` 供基线 `git show` 断言使用；无头 Chrome 在 Linux 带 `--no-sandbox`/`--disable-dev-shm-usage`）。
+  - `node-tests`（Ubuntu + Node 22）：显式跑完全部 **16 个 Node 测试脚本**（`device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`、scene 三件套、`onboarding-ui-test`、`pairing-broker-test`、`relay-test`、`broker-http-test`、`broker-qr-ui-test`、`android-wiring-static-test`、`media-integration-test`、`ap5-integration-test`、`windows-launcher-static-test`；checkout `fetch-depth: 0` 供基线 `git show` 断言使用；无头 Chrome 在 Linux 带 `--no-sandbox`/`--disable-dev-shm-usage`）。
   - `android-tests`（Ubuntu + JDK 17 Temurin + Gradle 8.9 + SDK 34）：执行 `gradle --no-daemon --console=plain assembleDebug testDebugUnitTest`，**Android 编译与 JVM 单测已正式纳入 CI 门禁**。
 
 ## 自动化规则与协议
@@ -289,8 +297,9 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 | `node tools/android-wiring-static-test.mjs` | Android F10–F14 接线静态契约、纯 Kotlin 零 `android.*` 检查、`AndroidManifest.xml`/`ScanActivity.kt`/`build.gradle.kts` 与基线 `0bd01cf` 逐字节零差异、根 0 依赖、GitHub 更新隔离、私网二次门禁、CI 固定测试签名工作流 | **33/33 PASS** |
 | `node tools/media-integration-test.mjs` | MediaSession 媒体控制权限与动作回执集成测试、D-07 设备面媒体 API 拒绝 | **12/12 PASS** |
 | `node tools/ap5-integration-test.mjs` | AP-5 跨模块端到端集成：Broker + Relay + 场景媒体动作 + 会话恢复与 ACK 去重 | **20/20 PASS** |
+| `node tools/windows-launcher-static-test.mjs` | Windows 一键启动脚本 `-Status`/`-Stop`/开机自启 VBS、5 个双击 `.cmd` 入口（ASCII + CRLF）、`package-windows.mjs` 整合包契约、`docs/快速上手.md` 与 README 顶部入口 | **24/24 PASS** |
 
-`npm run test:all` 顺序运行以上 **15 个 Node 测试脚本**，合计 **565 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
+`npm run test:all` 顺序运行以上 **16 个 Node 测试脚本**，合计 **589 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
 
 - **已验证（代码已实现 / 本地测试通过 / 本地真实进程与浏览器验证通过 / GitHub CI 云端真实 runner 验证通过）**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、宏、HTTP API、Web 界面 + 浮窗 + 老板键、V1/V2 配对与信封、WAL 撤销闭环、GitHub 自动发版与更新选版逻辑、局域网私网 HTTP 传输门禁与分离平面/非回环管理页登录流程（本机非回环 socket + 无头 Chrome 实测）。
 - **未验证（真机验证未通过/未执行）**：真实 Android 手机安装 APK 与无障碍手势（红线禁止本轮装机/连 adb）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路（AP-6c 冻结）。
@@ -303,13 +312,15 @@ phonefloat/
 ├─ server.mjs              # 零依赖服务：mock / adb / device 三后端、配对、设备、自动浏览、宏、HTTP API
 ├─ package.json            # 服务端 Node >=18（测试与 sim-phone 需 Node 22+）；0 dependencies / 0 devDependencies
 ├─ README.md · LICENSE (MIT) · CHANGELOG.md · SECURITY.md · CONTRIBUTING.md · THIRD_PARTY_NOTICES.md
+├─ Start-PhoneFloat.cmd / Stop-PhoneFloat.cmd / Status-PhoneFloat.cmd / Install-Startup.cmd / Remove-Startup.cmd  # Windows 双击入口
 ├─ Dockerfile · docker-compose.yml · .dockerignore · .gitignore
-├─ .github/workflows/ci.yml  # Ubuntu + Node 22 跑全部 15 个 Node 测试脚本 + android-tests（JDK17/Gradle8.9/SDK34 编译与 JVM 单测）
+├─ .github/workflows/ci.yml  # Ubuntu + Node 22 跑全部 16 个 Node 测试脚本 + android-tests（JDK17/Gradle8.9/SDK34 编译与 JVM 单测）
 ├─ .github/workflows/release-apk.yml # v* 标签触发自动发版（固定公开 CI debug keystore + JVM 单测 + 上传 APK 到 Release）
 ├─ deploy/
 │  ├─ frps.toml / frpc.toml          # 反向隧道（VPS + 办公电脑）
 │  └─ nginx-phonefloat.conf          # 公网只放 /api/pair 与 /device
 ├─ docs/
+│  ├─ 快速上手.md           # 5 分钟上手（整合包 / 源码两条路线、手机准备、配对、FAQ）
 │  ├─ 方案梳理.md           # 需求/方案对比/隔离/风险/路线（v1.0）
 │  └─ 功能矩阵.md           # 2.0 功能 × 人群 × 部署/协议速查
 ├─ src/                    # B 阶段模块化核心（config/registry/state/command/connection/backends/protocol/codec 等，零依赖）
@@ -325,7 +336,11 @@ phonefloat/
 │  ├─ device-test.mjs      # 服务端集成测试（40 项，含宏停止/原设备绑定与 D-04 锁定/离线断言）
 │  ├─ b-guard-test.mjs     # B 阶段安全护栏与 V2 专项测试
 │  ├─ smoke.mjs            # v1 界面冒烟（自隔离 14+4 条件项，默认不碰 5173）
-│  └─ ui-v2-test.mjs       # v2 界面端到端（35 项，含宏编辑/停止/失败留稿与 iPhone 仿真）
+│  ├─ ui-v2-test.mjs       # v2 界面端到端（35 项，含宏编辑/停止/失败留稿与 iPhone 仿真）
+│  ├─ start-tailscale-windows.ps1  # Windows 一键启动/状态/停止/开机自启
+│  ├─ tailscale-verify.mjs         # Tailscale 入口基础验收 + 可选模拟手机全链路
+│  ├─ package-windows.mjs          # 构建免 Node 整合包（dist/PhoneFloat-win-x64.zip）
+│  └─ windows-launcher-static-test.mjs  # 启动器/整合包静态契约测试（24 项）
 ├─ preview/                # main.png / automation.png / float.png / stealth.png
 └─ data/config.json        # 运行时生成（gitignore）：设备 token 哈希、宏、apiToken、公网地址
 ```

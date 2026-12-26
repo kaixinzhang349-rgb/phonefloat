@@ -425,6 +425,19 @@ export function findChromeBinary() {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
+export async function waitForPage(page, expression, { timeoutMs = 8000, intervalMs = 80 } = {}) {
+  // 轮询页面内布尔表达式直到为真或超时；超时返回 false 由调用方既有断言判定，不在此抛错掩盖真实回归。
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const r = await page.send('Runtime.evaluate', { expression: `Boolean(${expression})`, returnByValue: true, awaitPromise: true });
+      if (!r.exceptionDetails && r.result && r.result.value === true) return true;
+    } catch { /* 导航/上下文切换中，重试 */ }
+    if (Date.now() >= deadline) return false;
+    await sleep(intervalMs);
+  }
+}
+
 export async function launchChromePage(pageUrl, { width = 1440, height = 1080 } = {}) {
   const chromePath = findChromeBinary();
   if (!chromePath) throw new Error('未找到 Chrome / Edge，可设置 CHROME_PATH');
@@ -511,6 +524,16 @@ export async function launchChromePage(pageUrl, { width = 1440, height = 1080 } 
   });
   await send('Runtime.enable');
   await send('Page.enable');
+  // 等页面 load 完成后再返回：headless Chrome 冷启动在低内存/高负载机器上可能超过测试里的固定 sleep，
+  // 此前会偶发读到尚未渲染的 HTML（例如引导页还停留在「正在读取配对信息…」）。这里只补齐等待，不改变任何断言口径。
+  const readyDeadline = Date.now() + 10000;
+  while (Date.now() < readyDeadline) {
+    try {
+      const ready = await send('Runtime.evaluate', { expression: "document.readyState === 'complete'", returnByValue: true });
+      if (ready && ready.result && ready.result.value === true) break;
+    } catch { /* 执行上下文尚未就绪，重试 */ }
+    await sleep(100);
+  }
 
   const close = async () => {
     try { cdp.close(); } catch { /* ignore */ }

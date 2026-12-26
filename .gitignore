@@ -8,6 +8,7 @@ data/
 # dependencies / build outputs
 node_modules/
 relay/node_modules/
+dist/
 npm-debug.log*
 .toolchain/
 coverage/
