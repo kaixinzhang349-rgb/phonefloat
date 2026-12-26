@@ -64,6 +64,9 @@ jobs:
           node tools/media-integration-test.mjs
           node tools/ap5-integration-test.mjs
 
+      - name: Windows launcher, autostart and bundle static contract
+        run: node tools/windows-launcher-static-test.mjs
+
   android-tests:
     name: Android assembleDebug + JVM unit tests (JDK 17 / Gradle 8.9 / SDK 34)
     runs-on: ubuntu-latest
