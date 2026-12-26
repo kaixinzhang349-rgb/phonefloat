@@ -46,6 +46,7 @@ jobs:
           node tools/scene-unit-test.mjs
           node tools/scene-integration-test.mjs
           node tools/scene-ui-test.mjs
+          node tools/onboarding-ui-test.mjs
 
       - name: Pairing broker and Relay suites
         run: |
