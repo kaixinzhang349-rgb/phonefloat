@@ -160,6 +160,35 @@ node tools/sim-phone.mjs --server http://127.0.0.1:5173 --code <配对码> --nam
 
 ## 接入真 Android 手机（手机只联网 + 反向隧道）
 
+### 免同一 Wi-Fi：Tailscale 快速方案（Windows，无需 VPS）
+
+适合手机使用 4G/5G、电脑使用宽带或网线，且两端都能安装 Tailscale 的场景。这里使用 **Tailscale Serve 的组网内 HTTPS 入口**，不是把 `100.x` 虚拟 IP 直接拿去走明文 HTTP（PhoneFloat 会按安全策略拒绝 CGNAT 明文地址）。
+
+1. 电脑安装并登录 Tailscale，确认 Tailscale 管理后台已启用 MagicDNS 与 HTTPS Certificates；安装 Node 22+。
+2. 在仓库根目录执行：
+
+   ```powershell
+   npm run start:tailscale
+   ```
+
+   脚本默认启动最新代码的安全双端口实例：管理面 `http://127.0.0.1:5174`、本机设备面 `127.0.0.1:5180`、Tailscale HTTPS 入口 `8443`，运行数据独立保存在 `data/tailscale/`。脚本会输出实际的 `https://<电脑名>.ts.net:8443` 配对地址，写入控制台配对信息并执行 8 项入口验收。重复执行会复用当前实例，不会重复启动。
+
+3. Android 手机安装 Tailscale，登录**与电脑相同的 Tailscale 账号**并显示 Connected。然后在电脑控制台点「复制配对信息」或让手机扫描配对二维码，在 PhoneFloat App 中确认配对并开启无障碍。
+4. 手机保持 Tailscale 与 PhoneFloat 的后台运行/电池白名单。确认 Tailscale 仍连接后，可以关闭手机 Wi-Fi，用 4G/5G 验证上滑、暂停和 ACK 回执。
+5. 电脑重启后重新执行 `npm run start:tailscale` 即可恢复 PhoneFloat；Tailscale Serve 配置本身会保留。
+
+安全边界：该入口**仅 tailnet 内可访问**，脚本不会启用 Funnel，也不会重置或覆盖其它 Serve 端口。Serve 只转发到独立设备面，`/`、`/ws` 和管理 API 均保持 403，管理控制台不会暴露给手机或公网。已有其它 443/Funnel 服务不受影响。
+
+基础验收（需把地址换成脚本实际输出）：
+
+```bash
+npm run verify:tailscale -- --url https://<电脑名>.ts.net:8443 --data-dir data/tailscale
+```
+
+如需在无其它在线设备时做模拟手机全链路验收，可追加 `--full-pair`：会真实完成配对、WSS 连接和指令 ACK，然后自动撤销并删除模拟设备。此项是**模拟器验证，不等于 Android 真机验收**；这些实时组网脚本不纳入隔离的 `test:all`。
+
+### VPS + FRP + Nginx 方案（可选）
+
 > ⚠️ **不要把 `server.mjs` 的 5173 端口直接暴露公网**：`/`、`/ws` 与 `/api/*` 管理面只允许本机回环访问（`/api/*` 有 `apiToken` 鉴权，`/ws` 自 B 阶段起也要求一次性 ticket 或 token 与同源 Origin 校验，`/` 本身无登录）。公网入口**只反代 `POST /api/pair` 和 `/device` 两个路径**（下面 Nginx 示例已按这个限制配置）。
 
 以 VPS + frp + Nginx 为例（≈10 分钟）：
@@ -205,7 +234,7 @@ server {
 3. 控制台设备列表出现手机 → 在线 · 当前；在「自动化」或手机面板上点「↑ 上滑 / 暂停」即真实生效。
 4. 控制台「接入」页可保存公网地址（只用于提示/复制配对信息）。手机端流量走自己的 4G/5G；电脑流量走公司宽带；只有 TLS 指令经你的中转。
 
-**没服务器/不想买 VPS 的替代**：Tailscale / ZeroTier 组网（手机与电脑同一虚拟网，App 地址填电脑的虚拟 IP + 端口，需电脑能装客户端）；Cloudflare Tunnel（电脑出站，域名映射 `/api/pair` 与 `/device`，国内链路波动大）。**只有电脑在家庭宽带且有公网 IPv6/IPv4** 时才可能手机直连电脑，办公网内基本不成立。
+**没服务器/不想买 VPS**：优先使用上面的 Tailscale Serve 快速方案；也可用 ZeroTier 等组网，但必须另配受信 HTTPS 入口。不要直接填写 `http://100.x` Tailscale CGNAT 地址，PhoneFloat 会按公网明文安全策略拒绝。Cloudflare Tunnel 可作为另一替代（电脑出站，域名映射 `/api/pair` 与 `/device`，国内链路波动大）。**只有电脑在家庭宽带且有公网 IPv6/IPv4** 时才可能手机直连电脑，办公网内基本不成立。
 
 ### Docker 与部署模板（可选）
 
@@ -217,7 +246,7 @@ docker compose logs -f phonefloat
 - `Dockerfile` 基于 `node:22-alpine`，零 `npm install`；`DATA_DIR=/data`、`HOST=0.0.0.0` 仅用于容器内部。
 - `docker-compose.yml` 端口映射固定为 `127.0.0.1:5173:5173`，**不要**改成 `0.0.0.0` 暴露到办公局域网/公网。
 - `deploy/frps.toml`、`deploy/frpc.toml`、`deploy/nginx-phonefloat.conf` 是跨网入口模板：frps 必须 `proxyBindAddr="127.0.0.1"` + `auth.token`，Nginx 只放行 `POST /api/pair` 与 `/device`（其余 403），TLS 证书用 Let's Encrypt 等自备。
-- 免服务器替代：Tailscale / ZeroTier 组网（手机与电脑加入同一虚拟网，App 地址填电脑虚拟 IP 的 `http://…:5173`，需要电脑可装客户端）。
+- 免服务器替代：`tools/start-tailscale-windows.ps1` + `tools/tailscale-verify.mjs` 提供 Tailscale Serve 组网内 HTTPS 启动与验收；ZeroTier 等其它组网也需另配受信 HTTPS，不使用 CGNAT 明文直连。
 - CI 在 `.github/workflows/ci.yml`（每次 push / PR 触发），含两个独立并行门禁 job：
   - `node-tests`（Ubuntu + Node 22）：显式跑完全部 **15 个 Node 测试脚本**（`device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`、scene 三件套、`onboarding-ui-test`、`pairing-broker-test`、`relay-test`、`broker-http-test`、`broker-qr-ui-test`、`android-wiring-static-test`、`media-integration-test`、`ap5-integration-test`；checkout `fetch-depth: 0` 供基线 `git show` 断言使用；无头 Chrome 在 Linux 带 `--no-sandbox`/`--disable-dev-shm-usage`）。
   - `android-tests`（Ubuntu + JDK 17 Temurin + Gradle 8.9 + SDK 34）：执行 `gradle --no-daemon --console=plain assembleDebug testDebugUnitTest`，**Android 编译与 JVM 单测已正式纳入 CI 门禁**。

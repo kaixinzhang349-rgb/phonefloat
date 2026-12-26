@@ -17,6 +17,7 @@ All notable changes to PhoneFloat are documented here. Format follows
 - **Friendlier admin-token login card**: the non-loopback management page gate is now a clear dark card with a "first time only, local access needs no token" note, a 3-step checklist pointing at `data/config.json` / `"apiToken"`, a show/hide password toggle, inline format hint for non-`pf_` values, and a note recommending the same-Wi-Fi pairing flow.
 - **Visible status toasts everywhere**: feedback messages (copy success/failure, pairing fallbacks, start-command copy) now appear as a global floating toast even when the classic phone-only toast area is hidden on the scene home.
 - **No dead end when V2 pairing is off**: choosing the V2 broker QR mode while `PAIR_BROKER_HTTP=1` is not set now falls back to the classic 6-digit code with an explicit toast, and the pairing card notes how to enable V2 instead of surfacing a 404.
+- **No-same-Wi-Fi Tailscale quick setup**: `npm run start:tailscale` starts a loopback-only management console plus an isolated device plane, publishes a tailnet-only HTTPS endpoint through Tailscale Serve on port 8443, saves that origin into pairing messages and verifies the live route. Existing Serve/Funnel ports are left untouched. `tools/tailscale-verify.mjs` checks HTTPS, management-plane isolation, pairing and WebSocket authentication; its optional `--full-pair` mode performs a simulated-device pairing/command/ACK round trip and then revokes the test device. Real Android verification remains a separate step.
 
 ### Fixed
 
