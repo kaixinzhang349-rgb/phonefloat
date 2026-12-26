@@ -21,6 +21,7 @@ All notable changes to PhoneFloat are documented here. Format follows
 
 ### Fixed
 
+- **Tailscale one-click start no longer appears to hang**: the Windows launcher now creates the PhoneFloat server through WMI as a detached process instead of `Start-Process`, so the background server does not inherit the caller's stdout handle. `npm run start:tailscale` returns normally in npm/CI/piped shells and still reuses an already-running instance from the PID file.
 - **Macros stay bound to their original device**: each run snapshots its steps and target device. Switching the selected device or disconnecting the target cancels the remaining sequence instead of sending it to another phone; disconnecting an unrelated device does not cancel the run.
 - **Truthful macro HTTP results**: `POST /api/macros/run` now returns the real `ok`, `cancelled`, `okSteps`, `failedSteps`, `completedSteps` and `totalSteps` instead of reporting `{ok:true}` after failed steps.
 - **No false macro-save success**: failed config writes roll back the in-memory create/update and return an error ACK. The browser keeps the current draft on write failure, disconnect or confirmation timeout and can retry after recovery.

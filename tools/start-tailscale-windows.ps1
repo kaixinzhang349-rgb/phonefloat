@@ -56,18 +56,34 @@ if (-not $serverPid) {
       throw "端口 $port 已被其它进程占用；请换 -ManagementPort / -DevicePort，或先停止旧实例。"
     }
   }
-  $env:HOST = '127.0.0.1'
-  $env:PORT = [string]$ManagementPort
-  $env:DEVICE_HOST = '127.0.0.1'
-  $env:DEVICE_PORT = [string]$DevicePort
-  $env:DATA_DIR = $DataDir
-  $env:PAIR_CODE = ''
-  $env:PAIR_BROKER_HTTP = '0'
-  $env:RELAY_ENABLED = '0'
-  $env:TRUST_PROXY = '0'
-  $p = Start-Process -FilePath $node -ArgumentList 'server.mjs' -WorkingDirectory $repo `
-    -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-  $serverPid = $p.Id
+  # 通过 WMI 以独立进程启动：不继承当前终端的标准输出句柄，
+  # 避免 npm / CI / 管道调用时因句柄未关闭而看起来“卡住”。
+  $envPairs = @(
+    'HOST=127.0.0.1',
+    "PORT=$ManagementPort",
+    'DEVICE_HOST=127.0.0.1',
+    "DEVICE_PORT=$DevicePort",
+    "DATA_DIR=$DataDir",
+    'PAIR_CODE=',
+    'PAIR_BROKER_HTTP=0',
+    'RELAY_ENABLED=0',
+    'TRUST_PROXY=0'
+  )
+  $setPart = ($envPairs | ForEach-Object { 'set "' + $_ + '"' }) -join ' && '
+  $cmdLine = $setPart + ' && "' + $node + '" server.mjs >> "' + $stdout + '" 2>> "' + $stderr + '"'
+  $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = 'cmd.exe /c ' + $cmdLine
+    CurrentDirectory = $repo
+  }
+  if ($created.ReturnValue -ne 0) { throw "无法启动 PhoneFloat 服务进程（Win32_Process.Create 返回 $($created.ReturnValue)）。" }
+  $serverPid = 0
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 250
+    $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($created.ProcessId)" -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -match 'server\.mjs' } | Select-Object -First 1
+    if ($child) { $serverPid = [int]$child.ProcessId; break }
+  }
+  if (-not $serverPid) { $serverPid = [int]$created.ProcessId }
   Set-Content -LiteralPath $pidFile -Value $serverPid -Encoding ascii
 }
 
