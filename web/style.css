@@ -1026,3 +1026,85 @@ button, summary, a { -webkit-tap-highlight-color: rgba(124, 92, 255, 0.18); }
   .macro-more summary, .tab, .device-actions button, .li-actions button { touch-action: manipulation; }
 }
 
+
+/* 配对引导：3 步说明 + 手机访问地址诊断 */
+.pair-steps { list-style: none; margin: 10px 0 4px; padding: 0; display: flex; flex-direction: column; gap: 5px; counter-reset: pairstep; }
+.pair-steps li { position: relative; padding-left: 23px; font-size: 11.5px; line-height: 1.55; color: var(--muted); counter-increment: pairstep; }
+.pair-steps li::before {
+  content: counter(pairstep); position: absolute; left: 0; top: 1px; width: 17px; height: 17px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #d9ccff;
+  background: rgba(140, 108, 255, 0.2); border: 1px solid rgba(140, 108, 255, 0.36);
+}
+.pair-steps b { color: var(--text); font-weight: 600; }
+.addr-hint {
+  flex: 1 0 100%; margin-top: 8px; padding: 7px 10px; border-radius: 9px;
+  font-size: 11.5px; line-height: 1.55; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.025);
+  color: var(--muted); overflow-wrap: anywhere;
+}
+.addr-hint[hidden] { display: none; }
+.addr-hint.warn { border-color: rgba(255, 176, 32, 0.4); background: rgba(255, 176, 32, 0.08); color: #ffd88a; }
+.addr-hint.ok { border-color: rgba(88, 224, 192, 0.28); background: rgba(88, 224, 192, 0.06); color: #b7f2e3; }
+
+/* 管理令牌登录（非回环访问时的首次验证弹层） */
+.pf-gate {
+  position: fixed; inset: 0; z-index: 99999; display: flex; align-items: flex-start; justify-content: center;
+  padding: max(18px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  overflow-y: auto; background: radial-gradient(720px 320px at 50% 0%, rgba(140, 108, 255, 0.22), transparent 70%), rgba(7, 9, 14, 0.8);
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+.pf-gate-card {
+  width: 100%; max-width: 500px; margin: auto 0; padding: 22px 22px 18px; color: #e9ecf5;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0)), #121620;
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 18px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55); line-height: 1.6; font-size: 13px;
+}
+.pf-gate-badge {
+  display: inline-flex; align-items: center; margin-bottom: 8px; padding: 3px 9px; border-radius: 999px;
+  font-size: 11px; color: #cdbdff; background: rgba(140, 108, 255, 0.16); border: 1px solid rgba(140, 108, 255, 0.36);
+}
+.pf-gate-title { margin: 0 0 6px; font-size: 20px; color: #fff; letter-spacing: .01em; }
+.pf-gate-lead { margin: 0 0 12px; color: #b8c0d4; }
+.pf-gate-steps { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.pf-gate-steps li { display: flex; gap: 10px; align-items: flex-start; padding: 9px 10px; border-radius: 11px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); }
+.pf-gate-stepnum {
+  flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12px; font-weight: 800; color: #fff; background: linear-gradient(135deg, #8c6cff, #6a4df0);
+}
+.pf-gate-steptext { min-width: 0; color: #d7dceb; }
+.pf-gate-steptext code, .pf-gate-tip code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; padding: 1px 5px; border-radius: 5px;
+  background: rgba(140, 108, 255, 0.16); border: 1px solid rgba(140, 108, 255, 0.3); color: #e4dcff; overflow-wrap: anywhere;
+}
+.pf-gate-field { display: flex; flex-direction: column; gap: 6px; }
+.pf-gate-label { font-size: 12px; font-weight: 600; color: #c8cfe2; }
+.pf-gate-input-row { display: flex; gap: 8px; }
+.pf-gate-input-row input {
+  flex: 1; min-width: 0; width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(0, 0, 0, 0.32); color: #fff;
+  font-size: 16px; font-family: inherit; outline: none; transition: border-color .15s, box-shadow .15s;
+}
+.pf-gate-input-row input:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(140, 108, 255, 0.22); }
+.pf-gate-input-row input:disabled { opacity: .55; }
+.pf-gate-eye {
+  flex: none; min-width: 58px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05); color: #cfd6e8; font-size: 13px; cursor: pointer; font-family: inherit;
+}
+.pf-gate-eye:hover { border-color: rgba(140, 108, 255, 0.6); color: #fff; }
+.pf-gate-err { min-height: 20px; margin-top: 8px; font-size: 12.5px; line-height: 1.5; color: #ff9db0; }
+.pf-gate-err[data-kind="warn"] { color: #ffd27a; }
+.pf-gate-submit {
+  width: 100%; margin-top: 2px; padding: 12px 14px; border: 0; border-radius: 11px;
+  background: linear-gradient(135deg, #8c6cff, #6d4ff2); color: #fff; font-size: 15px; font-weight: 700;
+  cursor: pointer; font-family: inherit; box-shadow: 0 10px 24px rgba(108, 79, 242, 0.32); transition: transform .12s ease, opacity .15s ease;
+}
+.pf-gate-submit:hover { transform: translateY(-1px); }
+.pf-gate-submit:disabled { opacity: .6; cursor: progress; transform: none; }
+.pf-gate-tip { margin-top: 14px; padding-top: 10px; border-top: 1px dashed rgba(255, 255, 255, 0.12); color: #aab3c8; font-size: 12px; }
+.pf-gate-tip summary { cursor: pointer; color: #c9b8ff; }
+.pf-gate-tip p { margin: 6px 0 0; line-height: 1.65; }
+.pf-gate-foot { margin: 10px 0 0; font-size: 11.5px; color: var(--dim); }
+@media (pointer: coarse) {
+  .pf-gate-tip summary { display: flex; align-items: center; min-height: 44px; }
+  .pf-gate-eye { min-width: 60px; }
+}

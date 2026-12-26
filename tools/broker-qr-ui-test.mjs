@@ -621,11 +621,26 @@ async function main() {
       document.querySelector('#btnShareCopyLink').click();
       document.querySelector('#btnSharePreview').click();
       await new Promise((r) => setTimeout(r, 150));
+      const code = (document.getElementById('pairCode') || {}).textContent || '';
+      const qr = window.qrcode(0, 'M');
+      qr.addData('phonefloat://pair?server=' + encodeURIComponent(${JSON.stringify(devUrl)}) + '&code=' + encodeURIComponent(code));
+      qr.make();
+      const expectedDevicePlaneQr = qr.createDataURL(4, 2);
+      const sceneQr = document.getElementById('scenePairQr');
+      const sceneTip = document.getElementById('sceneAddrTip');
       return {
         val: sel.value, opts,
         copied: window.__copiedD07[0] || '',
         opened: window.__openedD07 || '',
         help: (document.querySelector('#shareHelpMsg') || {}).textContent || '',
+        legacyQrUsesDevicePlane: document.getElementById('pairQr').src === expectedDevicePlaneQr
+          && document.getElementById('simpleQr').src === expectedDevicePlaneQr,
+        sceneQrTarget: sceneQr ? (sceneQr.dataset.qrTarget || '') : '',
+        sceneTipOk: Boolean(sceneTip) && sceneTip.classList.contains('ok') && sceneTip.textContent.includes(${JSON.stringify(devUrl)}),
+        sceneFixAbsent: !document.getElementById('sceneFixDetails'),
+        onboardVisible: Boolean(document.getElementById('sceneOnboard')) && !document.getElementById('sceneOnboard').hidden,
+        pairAddrOk: Boolean(document.getElementById('pairAddrHint')) && !document.getElementById('pairAddrHint').hidden
+          && document.getElementById('pairAddrHint').classList.contains('ok') && document.getElementById('pairAddrHint').textContent.includes(${JSON.stringify(devUrl)}),
       };
     })()`);
     const devGuideResp = await fetch(devUrl + '/connect.html');
@@ -638,6 +653,10 @@ async function main() {
       && !d07Ui.help.includes('需先设 HOST=') && d07Ui.help.includes('设备面')
       && devGuideResp.status === 403 && topoChrome.consoleErrors.length === 0,
       `val=${d07Ui.val} opts=${d07Ui.opts.length} guideStatus=${devGuideResp.status}`);
+    check('SHARE-6b 分离平面下配对二维码自动改用设备面地址（场景/简洁/经典三处一致），场景新手引导提示设备面地址且不再误报 127.0.0.1',
+      d07Ui.onboardVisible && d07Ui.sceneQrTarget === devUrl && d07Ui.legacyQrUsesDevicePlane
+      && d07Ui.sceneTipOk && d07Ui.sceneFixAbsent && d07Ui.pairAddrOk,
+      JSON.stringify({ target: d07Ui.sceneQrTarget, qr: d07Ui.legacyQrUsesDevicePlane, tip: d07Ui.sceneTipOk, addr: d07Ui.pairAddrOk }));
 
     // SHARE-7：管理面直接绑非回环单 IP（HOST=lanIp）
     const mgmtLan = await makeTopoController({ host: lanIp, port: 0, brokerHttpEnabled: true, pairCodeEnv: '654321' });
@@ -657,6 +676,21 @@ async function main() {
     check('SHARE-7a D-03 不放宽：非回环访问无 apiToken 时 /api/ws-ticket 仍 403、网页 WS 不连通，弹出管理员令牌登录卡片而非无限空转重连',
       gateShown && rawNoTokenTicket.status === 403 && !gateInit.wsOpen && !/^\d{6}$/.test(gateInit.pairCode) && topoChrome.consoleErrors.length === 0);
 
+    const gateUiInfo = await evalTopo(`(() => {
+      const input = document.getElementById('pfAdminAuthTokenInput');
+      const eye = document.getElementById('pfAdminAuthToggle');
+      const before = input.type;
+      eye.click(); const shown = input.type;
+      eye.click(); const hiddenAgain = input.type;
+      return {
+        hasCard: Boolean(document.querySelector('#pfAdminAuthGate .pf-gate-card')),
+        steps: document.querySelectorAll('#pfAdminAuthGate .pf-gate-steps li').length,
+        firstStep: (document.querySelector('#pfAdminAuthGate .pf-gate-steps li') || {}).textContent || '',
+        before, shown, hiddenAgain,
+        submitLabel: document.getElementById('pfAdminAuthSubmit').textContent || '',
+        hasTip: Boolean(document.querySelector('#pfAdminAuthGate .pf-gate-tip')),
+      };
+    })()`);
     await evalTopo(`(() => {
       document.getElementById('pfAdminAuthTokenInput').value = 'pf_wrong_token_for_negative_test';
       document.getElementById('pfAdminAuthSubmit').click();
@@ -667,7 +701,14 @@ async function main() {
       gateStillThere: Boolean(document.getElementById('pfAdminAuthGate')),
       errText: (document.getElementById('pfAdminAuthErr') || {}).textContent || '',
       wsOpen: window.PF.isSocketOpen(),
+      submitReady: Boolean(document.getElementById('pfAdminAuthSubmit')) && document.getElementById('pfAdminAuthSubmit').disabled === false
+        && document.getElementById('pfAdminAuthSubmit').textContent === '验证并连接',
+      inputReady: Boolean(document.getElementById('pfAdminAuthTokenInput')) && document.getElementById('pfAdminAuthTokenInput').disabled === false,
     })`);
+    check('SHARE-7e 管理员令牌登录弹层改版：步骤化说明（3 步）+ 显示/隐藏切换 + 验证失败后按钮/输入框复位可重试',
+      gateUiInfo.hasCard && gateUiInfo.steps === 3 && gateUiInfo.firstStep.includes('config.json') && gateUiInfo.before === 'password'
+      && gateUiInfo.shown === 'text' && gateUiInfo.hiddenAgain === 'password' && gateUiInfo.submitLabel === '验证并连接' && gateUiInfo.hasTip
+      && afterWrong.submitReady && afterWrong.inputReady, JSON.stringify(afterWrong));
     await evalTopo(`(() => {
       document.getElementById('pfAdminAuthTokenInput').value = ${JSON.stringify(mgmtLan.apiToken)};
       document.getElementById('pfAdminAuthSubmit').click();

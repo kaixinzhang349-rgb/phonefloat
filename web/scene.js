@@ -15,7 +15,7 @@
     view: 'scene',
     sceneState: null,       // 服务端 sceneState
     catalog: new Map(),     // actionId -> def
-    conn: { mode: 'mock', device: '', hasDevice: false, volume: 8, maxVolume: 15, devices: [], pairCode: '', pairExpiresAt: 0, publicUrl: '', macros: [] },
+    conn: { mode: 'mock', device: '', hasDevice: false, volume: 8, maxVolume: 15, devices: [], pairCode: '', pairExpiresAt: 0, publicUrl: '', lanIps: [], deviceBindHost: '', devicePort: null, macros: [], ready: false },
     lastResult: null,
     lastClientCommandId: null,
     showChooser: false,
@@ -24,6 +24,7 @@
     selectedMacroId: '',
     mediaPackageName: '',
     toastTimer: 0,
+    onboardCollapsed: false,
   };
 
   function isSceneViewActive() { return S.view === 'scene'; }
@@ -82,6 +83,57 @@
     el.classList.toggle('err', Boolean(isErr));
     clearTimeout(S.toastTimer);
     S.toastTimer = setTimeout(() => { el.remove(); }, 3200);
+  }
+
+  /* ---------------- 新手配对辅助 ---------------- */
+
+  function hostForUrl(h) {
+    const s = String(h || '');
+    return s.includes(':') && !s.startsWith('[') ? '[' + s + ']' : s;
+  }
+
+  // 二维码里的手机可达地址：公网地址 > 设备面独立端口 > 当前页面地址（默认与旧公式一致）
+  function pairingOrigin(st) {
+    const pub = String(st.publicUrl || '').trim().replace(/\/+$/, '');
+    if (pub) return pub;
+    const devHost = String(st.deviceBindHost || '').replace(/^\[|\]$/g, '');
+    if (devHost && st.devicePort && !/^(127\.|localhost$|::1$)/i.test(devHost)) {
+      return 'http://' + hostForUrl(devHost) + ':' + st.devicePort;
+    }
+    return location.origin.replace(/\/+$/, '');
+  }
+
+  function isLoopbackUrl(u) {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(u || '').replace(/\/+$/, ''));
+  }
+
+  function firstLanIp(st) {
+    const ips = Array.isArray(st.lanIps) ? st.lanIps : [];
+    const hit = ips.find((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(String(ip)) && !/^127\./.test(ip) && !/^169\.254\./.test(ip));
+    return hit || '你的电脑局域网IP';
+  }
+
+  function lanStartCommand(st) {
+    return "$env:HOST='127.0.0.1'; $env:DEVICE_HOST='" + firstLanIp(st) + "'; $env:DEVICE_PORT='5180'; node server.mjs";
+  }
+
+  async function copyPlain(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* fall through：http 非安全上下文走 execCommand 兜底 */ }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.readOnly = true;
+    ta.setAttribute('aria-hidden', 'true');
+    ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0;font-size:16px;pointer-events:none';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    let ok = false;
+    try { ok = document.execCommand('copy') === true; } catch { ok = false; }
+    ta.remove();
+    return ok;
   }
 
   function actionDef(id) { return S.catalog.get(id) || null; }
@@ -155,15 +207,19 @@
         </div>
         <div class="scene-pair-mini" id="scenePairCard">
           <img class="scene-pair-qr" id="scenePairQr" alt="场景页配对二维码">
-          <div>
+          <div class="scene-pair-info">
             <div class="scene-muted">手机扫码配对码</div>
             <div class="scene-pair-code" id="scenePairCode">------</div>
-            <div class="scene-muted" id="scenePairExpire" style="font-size:11px;margin-top:2px"></div>
-            <div style="margin-top:6px"><button type="button" class="scene-btn" data-scene-op="new-pair" style="padding:4px 10px;font-size:12px">换配对码</button></div>
+            <div class="scene-pair-expire" id="scenePairExpire"></div>
+            <div class="scene-pair-actions">
+              <button type="button" class="scene-btn" data-scene-op="new-pair">换配对码</button>
+              <button type="button" class="scene-btn primary" data-scene-op="copy-pair">复制配对信息</button>
+            </div>
             <div class="scene-pair-note">手机扫码后需在手机弹窗点「确认配对并连接」</div>
           </div>
         </div>
       </section>
+      <section class="scene-card scene-onboard" id="sceneOnboard" hidden aria-label="新手连接手机引导"></section>
       <section class="scene-card" id="sceneHero"></section>
       <section class="scene-result-box" id="sceneLastResult" aria-live="polite">
         <div class="scene-result-head">
@@ -191,6 +247,106 @@
     slot.innerHTML = `<div class="scene-recovery" id="sceneRecoveryNotice">部分损坏的场景配置已自动隔离恢复（设备、Token、宏等其余配置未改动）：<br>${w.slice(0, 4).map((x) => '· ' + esc(x)).join('<br>')} <button type="button" class="scene-btn" data-scene-op="dismiss-warnings" style="margin-left:8px;padding:2px 8px;font-size:11px">知道了</button></div>`;
   }
 
+  function renderPairMeta() {
+    const st = S.conn;
+    const expired = Boolean(st.pairExpiresAt && st.pairExpiresAt <= Date.now());
+    const pc = document.getElementById('scenePairCode');
+    if (pc) {
+      pc.textContent = st.pairCode || '------';
+      pc.classList.toggle('expired', expired);
+    }
+    const pe = document.getElementById('scenePairExpire');
+    if (pe) {
+      if (!st.pairExpiresAt) {
+        pe.textContent = st.pairCode && st.pairCode !== '------' ? '当前配对码长期有效，可随时更换' : '';
+      } else {
+        const left = Math.max(0, st.pairExpiresAt - Date.now());
+        if (!left) pe.textContent = '已过期，点「换配对码」刷新';
+        else {
+          const mm = String(Math.floor(left / 60000)).padStart(2, '0');
+          const ss = String(Math.floor((left % 60000) / 1000)).padStart(2, '0');
+          pe.textContent = '剩余 ' + mm + ':' + ss + ' 后过期';
+        }
+      }
+      pe.classList.toggle('expired', expired);
+    }
+    const qrImg = document.getElementById('scenePairQr');
+    if (!qrImg) return;
+    const target = pairingOrigin(st);
+    qrImg.classList.toggle('is-expired', expired);
+    if (typeof window.qrcode === 'function' && st.pairCode && st.pairCode.length === 6) {
+      const key = st.pairCode + '|' + target;
+      if (qrImg.dataset.qk !== key) {
+        try {
+          const qr = window.qrcode(0, 'M');
+          qr.addData('phonefloat://pair?server=' + encodeURIComponent(target) + '&code=' + encodeURIComponent(st.pairCode));
+          qr.make();
+          qrImg.src = qr.createDataURL(4, 2);
+          qrImg.dataset.qk = key;
+          qrImg.dataset.qrTarget = target;
+          qrImg.title = isLoopbackUrl(target)
+            ? '这是本机回环地址，手机扫了连不上；按左侧「让手机连上来的做法」处理后，二维码会自动更新为手机可达地址'
+            : '手机 App「扫码配对」直接扫这个码';
+        } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  function renderOnboard() {
+    const box = document.getElementById('sceneOnboard');
+    if (!box) return;
+    const st = S.conn;
+    const show = Boolean(st.ready) && st.mode === 'mock';
+    box.hidden = !show;
+    if (!show) { if (box.innerHTML) box.innerHTML = ''; return; }
+    const target = pairingOrigin(st);
+    const loopback = isLoopbackUrl(target);
+    const cmd = lanStartCommand(st);
+    const localPage = 'http://127.0.0.1:' + esc(location.port || '5173');
+    const connectedViaDevicePlane = !st.publicUrl && Boolean(st.deviceBindHost && st.devicePort) && !loopback;
+    const stepsHtml = S.onboardCollapsed ? '' : `
+      <ol class="scene-steps">
+        <li class="scene-step">
+          <span class="scene-step-num">1</span>
+          <div><b>装 App</b><p>在被控的安卓手机上安装并打开 PhoneFloat App。用 iPhone 遥控？直接用 Safari 打开本控制台即可，不用装 App。</p></div>
+        </li>
+        <li class="scene-step">
+          <span class="scene-step-num">2</span>
+          <div><b>扫码或输码</b><p>点 App 里的「扫码配对」扫右侧二维码，或手动输入 6 位配对码，再在手机弹窗点「确认配对并连接」。</p></div>
+        </li>
+        <li class="scene-step">
+          <span class="scene-step-num">3</span>
+          <div><b>开无障碍</b><p>在 App 里按提示开启无障碍服务，等顶部状态变成「已连接」，本页按钮就能真正操控手机。</p></div>
+        </li>
+      </ol>
+      <div class="scene-addr-tip ${loopback ? 'warn' : 'ok'}" id="sceneAddrTip">
+        ${loopback ? `
+          <b>先别急着扫码：</b>当前页面地址是 <code>${esc(location.host || target.replace(/^https?:\/\//i, ''))}</code>，二维码里也是这个本机地址，手机扫了会连它自己、连不上。
+          <details class="scene-fix" id="sceneFixDetails">
+            <summary>让手机连上来的 30 秒做法（点开）</summary>
+            <div class="scene-fix-body">
+              <p><b>推荐 · 同一 Wi-Fi 直连：</b>先关掉正在运行的服务窗口，在项目文件夹打开 PowerShell 运行下面命令，然后重新打开 <code>${localPage}</code>。本页二维码和配对码会自动换成手机能访问的地址：</p>
+              <code class="scene-cmd" id="sceneFixCmd">${esc(cmd)}</code>
+              <div class="scene-fix-actions">
+                <button type="button" class="scene-btn primary scene-inline-btn" data-scene-op="copy-lan-cmd">复制启动命令</button>
+                <span class="scene-muted">手机和电脑连同一个 Wi-Fi；Windows 防火墙弹窗请点「允许」；端口被占用就把 DEVICE_PORT 改成 5181。</span>
+              </div>
+              <p><b>跨网络：</b>用 Nginx / frp 把本服务暴露到公网后，到「经典工作台 → 接入」填入公网地址。</p>
+            </div>
+          </details>` : `
+          <b>手机访问地址：</b><code>${esc(target)}</code>${connectedViaDevicePlane ? '（设备面独立端口，手机和电脑连同一个 Wi-Fi 即可）' : ''}。用安卓手机扫右侧二维码，或输入 6 位配对码即可。`}
+      </div>`;
+    box.innerHTML = `
+      <div class="scene-onboard-head">
+        <div>
+          <h2 class="scene-onboard-title">3 步连上手机 <span class="scene-tag ok">新手引导</span></h2>
+          <p class="scene-onboard-sub">完成后，本页按钮就会真正操控手机；现在点按钮只是演示，不会动到真机。</p>
+        </div>
+        <button type="button" class="scene-btn" data-scene-op="toggle-onboard" aria-expanded="${S.onboardCollapsed ? 'false' : 'true'}">${S.onboardCollapsed ? '展开引导' : '收起引导'}</button>
+      </div>
+      ${stepsHtml}`;
+  }
+
   function renderConnAndNav() {
     const st = S.conn;
     const modeText = st.mode === 'device' ? '联网设备' : st.mode === 'adb' ? 'ADB 真机' : '演示（模拟）';
@@ -204,28 +360,12 @@
     const sub = document.getElementById('sceneConnSub');
     if (sub) {
       sub.textContent = st.mode === 'device'
-        ? `目标手机在线 · 场景按钮会真实下发到该手机并等待 ACK。切换场景不会断开连接。`
-        : '当前未锁定在线手机：点击动作将走演示 Mock 并在结果框标注「模拟结果」；若已锁定离线手机则返回 OFFLINE，绝不静默切换其他设备。';
+        ? `已连接「${st.device || '手机'}」· 场景按钮会真实下发到这台手机并等待回执；切换场景不会断开连接。`
+        : (st.mode === 'adb'
+          ? '已通过 ADB 连接真机：场景按钮会真实下发并等待回执；切换场景不会断开连接。'
+          : '还没连上手机：按下面 3 步完成配对。未连接时点击动作只在演示模式运行并标注「模拟结果」，不会操控真机。');
     }
-
-    const pc = document.getElementById('scenePairCode');
-    if (pc) pc.textContent = st.pairCode || '------';
-    const pe = document.getElementById('scenePairExpire');
-    if (pe) pe.textContent = st.pairExpiresAt ? '10 分钟内有效' : '';
-    const qrImg = document.getElementById('scenePairQr');
-    if (qrImg && typeof window.qrcode === 'function' && st.pairCode && st.pairCode.length === 6) {
-      const key = st.pairCode + '|' + (st.publicUrl || '');
-      if (qrImg.dataset.qk !== key) {
-        try {
-          const origin = (st.publicUrl || location.origin).replace(/\/+$/, '');
-          const qr = window.qrcode(0, 'M');
-          qr.addData('phonefloat://pair?server=' + encodeURIComponent(origin) + '&code=' + encodeURIComponent(st.pairCode));
-          qr.make();
-          qrImg.src = qr.createDataURL(4, 2);
-          qrImg.dataset.qk = key;
-        } catch (e) { /* ignore */ }
-      }
-    }
+    renderPairMeta();
 
     const nav = document.getElementById('sceneNavBar');
     if (nav && S.sceneState) {
@@ -263,7 +403,7 @@
             <div class="scene-preset-desc">${esc(sc.description)}</div>
             <div class="scene-preset-meta">
               <span class="scene-tag ok">${implCount} 个动作已接入</span>
-              ${unimplCount ? `<span class="scene-tag warn">${unimplCount} 个媒体/手势动作待 U3</span>` : '<span class="scene-tag ok">全部已接入</span>'}
+              ${unimplCount ? `<span class="scene-tag warn">${unimplCount} 个动作实验版（真机效果待验证）</span>` : '<span class="scene-tag ok">全部已接入</span>'}
             </div>
           </button>`;
       }).join('');
@@ -450,6 +590,7 @@
     if (root.hidden) return; // 经典视图下不重复重绘隐藏 DOM
     renderRecovery();
     renderConnAndNav();
+    renderOnboard();
     renderHero();
     renderLastResult();
     renderSettings();
@@ -469,8 +610,13 @@
       if (typeof msg.pairCode === 'string') S.conn.pairCode = msg.pairCode;
       if ('pairExpiresAt' in msg) S.conn.pairExpiresAt = msg.pairExpiresAt || 0;
       if (typeof msg.publicUrl === 'string') S.conn.publicUrl = msg.publicUrl;
+      if (Array.isArray(msg.lanIps)) S.conn.lanIps = msg.lanIps;
+      if (typeof msg.deviceBindHost === 'string') S.conn.deviceBindHost = msg.deviceBindHost;
+      if ('devicePort' in msg) S.conn.devicePort = Number(msg.devicePort) > 0 ? Number(msg.devicePort) : null;
       if (Array.isArray(msg.macros)) S.conn.macros = msg.macros;
+      S.conn.ready = true;
       renderConnAndNav();
+      renderOnboard();
       return;
     }
     if (msg.type === 'pair') {
@@ -547,6 +693,35 @@
       return;
     }
     if (op === 'new-pair') { PF.send({ type: 'newPairCode' }); return; }
+    if (op === 'toggle-onboard') { S.onboardCollapsed = !S.onboardCollapsed; renderOnboard(); return; }
+    if (op === 'copy-pair') {
+      const st = S.conn;
+      const target = pairingOrigin(st);
+      const code = st.pairCode || '------';
+      const lines = [
+        'PhoneFloat 连接手机（3 步）',
+        '1) 在安卓手机上安装并打开 PhoneFloat App（用 iPhone 遥控：直接用 Safari 打开控制台，无需安装）',
+        '2) 点「扫码配对」扫二维码，或手动填写：',
+        '   服务器地址：' + target,
+        '   配对码：' + code + (st.pairExpiresAt ? '（10 分钟内有效，过期在电脑上点「换配对码」）' : ''),
+        '3) 在手机弹窗点「确认配对并连接」，再到 App 里开启无障碍服务',
+      ];
+      if (isLoopbackUrl(target)) {
+        lines.push('提示：当前服务器地址是本机回环地址，手机连不上；请先按页面指引设置 DEVICE_HOST=电脑局域网IP 后重启服务，再重新复制。');
+      }
+      void copyPlain(lines.join('\n')).then((ok) => {
+        toast(ok ? '配对信息已复制' : '复制失败，请长按配对码手动复制', !ok);
+      });
+      return;
+    }
+    if (op === 'copy-lan-cmd') {
+      const cmdEl = document.getElementById('sceneFixCmd');
+      const cmd = cmdEl ? cmdEl.textContent : lanStartCommand(S.conn);
+      void copyPlain(cmd).then((ok) => {
+        toast(ok ? '启动命令已复制，粘贴到 PowerShell 运行' : '复制失败，请长按命令手动复制', !ok);
+      });
+      return;
+    }
 
     const active = currentScene();
     if (op === 'save-name' && active) {
@@ -684,6 +859,11 @@
       settings: S.sceneState ? S.sceneState.settings : null,
     }),
   };
+
+  setInterval(() => {
+    if (!isSceneViewActive()) return;
+    if (S.conn.ready) renderPairMeta();
+  }, 1000);
 
   renderSkeleton();
   applyView(shouldStartInClassic() ? 'classic' : 'scene', { updateUrl: false });

@@ -158,11 +158,29 @@
   /* ------------------------------------------------------------------ */
 
   let toastTimer = 0;
+  let globalToastTimer = 0;
   function toast(text) {
     toastEl.textContent = text;
     toastEl.classList.add('show');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1300);
+    // 场景首页 / 未展开高级面板时，经典手机区域不可见：同步在页面底部弹出全局提示，
+    // 保证「复制配对信息」「换配对码」等操作有真实可见反馈。
+    if (!toastEl.offsetParent) {
+      let g = document.getElementById('pfGlobalToast');
+      if (!g) {
+        g = document.createElement('div');
+        g.id = 'pfGlobalToast';
+        g.className = 'pf-global-toast';
+        g.setAttribute('role', 'status');
+        g.setAttribute('aria-live', 'polite');
+        document.body.appendChild(g);
+      }
+      g.textContent = text;
+      g.classList.add('show');
+      clearTimeout(globalToastTimer);
+      globalToastTimer = setTimeout(() => g.classList.remove('show'), 2200);
+    }
   }
 
   function log(text, isError = false) {
@@ -247,64 +265,172 @@
     if (el && el.parentNode) el.parentNode.removeChild(el);
   }
 
+  function resetAdminAuthGate() {
+    const errEl = document.getElementById('pfAdminAuthErr');
+    if (errEl && !errEl.dataset.kind) errEl.textContent = '';
+    const btn = document.getElementById('pfAdminAuthSubmit');
+    if (btn) { btn.disabled = false; btn.textContent = '验证并连接'; }
+    const input = document.getElementById('pfAdminAuthTokenInput');
+    if (input) input.disabled = false;
+  }
+
+  function setAdminGateError(text, kind = 'error') {
+    const errEl = document.getElementById('pfAdminAuthErr');
+    if (!errEl) return;
+    errEl.textContent = text || '';
+    errEl.dataset.kind = text ? kind : '';
+  }
+
   function showAdminAuthGate(errMsg) {
     let gate = document.getElementById('pfAdminAuthGate');
     if (gate) {
-      const errEl = document.getElementById('pfAdminAuthErr');
-      if (errEl) errEl.textContent = errMsg || '';
+      resetAdminAuthGate();
+      if (errMsg) setAdminGateError(errMsg, 'error');
+      const input = document.getElementById('pfAdminAuthTokenInput');
+      if (input) input.focus();
       return;
     }
     gate = document.createElement('div');
     gate.id = 'pfAdminAuthGate';
+    gate.className = 'pf-gate';
     gate.setAttribute('role', 'dialog');
     gate.setAttribute('aria-modal', 'true');
-    gate.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,0.62);display:flex;align-items:flex-start;justify-content:center;padding:max(18px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left));overflow-y:auto';
+    gate.setAttribute('aria-labelledby', 'pfAdminAuthTitle');
+    gate.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') ev.stopPropagation(); });
+
     const card = document.createElement('div');
-    card.style.cssText = 'max-width:520px;width:100%;background:#ffffff;color:#0f172a;border-radius:14px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,0.28);font-family:system-ui,-apple-system,sans-serif;line-height:1.55';
+    card.className = 'pf-gate-card';
+
+    const badge = document.createElement('span');
+    badge.className = 'pf-gate-badge';
+    badge.textContent = '仅首次需要 · 本机访问免输';
+
     const h = document.createElement('h3');
-    h.style.cssText = 'margin:0 0 10px;font-size:18px;color:#0f172a';
-    h.textContent = '需要管理令牌（apiToken）连接工作台';
-    const p1 = document.createElement('p');
-    p1.style.cssText = 'margin:6px 0;font-size:13px;color:#334155';
-    p1.textContent = '你正在通过非回环地址（如电脑局域网 IP）访问管理页。为保护手机控制权，服务端 D-03 规则只允许持正确 apiToken 的浏览器换取连接凭据（本机 127.0.0.1 访问无需这一步）。';
-    const p2 = document.createElement('p');
-    p2.style.cssText = 'margin:6px 0;font-size:13px;color:#334155';
-    p2.textContent = '获取方法：在运行服务的这台电脑上打开项目目录下 data/config.json，找到 "apiToken"（pf_ 开头）粘贴到下方。';
-    const p3 = document.createElement('p');
-    p3.style.cssText = 'margin:8px 0;padding:8px 10px;border-radius:8px;background:#f0fdfa;color:#115e59;font-size:12px';
-    p3.textContent = '同 Wi-Fi 手机连接更推荐的安全方式：保持默认 HOST=127.0.0.1 不变，另设 DEVICE_HOST=<电脑局域网IP>（可加固定 DEVICE_PORT）重启服务。这样管理页仍只限本机免登录，手机走独立设备面端口配对，局域网内其他人打不开管理控制台。';
+    h.id = 'pfAdminAuthTitle';
+    h.className = 'pf-gate-title';
+    h.textContent = '连接管理控制台';
+
+    const lead = document.createElement('p');
+    lead.className = 'pf-gate-lead';
+    lead.textContent = '你正在通过局域网地址打开控制台。为保护手机控制权，需要先验证管理令牌（apiToken）；验证通过后本标签页免重输。';
+
+    const ol = document.createElement('ol');
+    ol.className = 'pf-gate-steps';
+    const steps = [
+      [['打开令牌文件：在运行服务的电脑上，找到项目目录里的 ', 0], ['data/config.json', 1]],
+      [['复制令牌：找到 ', 0], ['"apiToken"', 1], [' 字段，复制 ', 0], ['pf_ 开头', 1], [' 的整串字符', 0]],
+      [['粘贴并连接：粘到下方输入框，点「验证并连接」即可进入控制台', 0]],
+    ];
+    steps.forEach((parts, i) => {
+      const li = document.createElement('li');
+      const num = document.createElement('span');
+      num.className = 'pf-gate-stepnum';
+      num.textContent = String(i + 1);
+      const txt = document.createElement('span');
+      txt.className = 'pf-gate-steptext';
+      parts.forEach(([t, isCode]) => {
+        if (isCode) {
+          const c = document.createElement('code');
+          c.textContent = t;
+          txt.appendChild(c);
+        } else {
+          txt.appendChild(document.createTextNode(t));
+        }
+      });
+      li.append(num, txt);
+      ol.appendChild(li);
+    });
+
+    const field = document.createElement('div');
+    field.className = 'pf-gate-field';
+    const label = document.createElement('label');
+    label.className = 'pf-gate-label';
+    label.setAttribute('for', 'pfAdminAuthTokenInput');
+    label.textContent = '管理令牌 apiToken';
+    const row = document.createElement('div');
+    row.className = 'pf-gate-input-row';
     const input = document.createElement('input');
     input.id = 'pfAdminAuthTokenInput';
     input.type = 'password';
     input.autocomplete = 'off';
     input.spellcheck = false;
-    input.placeholder = '粘贴 apiToken（pf_…）';
-    input.style.cssText = 'width:100%;box-sizing:border-box;margin-top:8px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px';
+    input.placeholder = '粘贴 pf_ 开头的令牌';
+    input.setAttribute('aria-describedby', 'pfAdminAuthErr');
+    const eye = document.createElement('button');
+    eye.id = 'pfAdminAuthToggle';
+    eye.type = 'button';
+    eye.className = 'pf-gate-eye';
+    eye.textContent = '显示';
+    eye.setAttribute('aria-label', '显示或隐藏令牌');
+    eye.setAttribute('aria-pressed', 'false');
+    eye.addEventListener('click', () => {
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      eye.textContent = show ? '隐藏' : '显示';
+      eye.setAttribute('aria-pressed', show ? 'true' : 'false');
+      input.focus();
+    });
+    row.append(input, eye);
+    field.append(label, row);
+
     const errEl = document.createElement('div');
     errEl.id = 'pfAdminAuthErr';
-    errEl.style.cssText = 'min-height:20px;margin-top:6px;font-size:12px;color:#b91c1c';
+    errEl.className = 'pf-gate-err';
+    errEl.setAttribute('role', 'alert');
     errEl.textContent = errMsg || '';
+
     const btn = document.createElement('button');
     btn.id = 'pfAdminAuthSubmit';
     btn.type = 'button';
-    btn.textContent = '验证并连接工作台';
-    btn.style.cssText = 'width:100%;margin-top:6px;padding:11px 14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;font-weight:600;cursor:pointer';
+    btn.className = 'pf-gate-submit';
+    btn.textContent = '验证并连接';
+
     const submit = () => {
-      const tok = String(input.value || '').trim();
-      if (!tok) { errEl.textContent = '请粘贴 data/config.json 里的 apiToken'; return; }
-      input.value = '';
+      if (btn.disabled) return;
+      const tok = String(input.value || '').replace(/[\s\u200b-\u200d\ufeff]/g, '');
+      if (!tok) {
+        setAdminGateError('请先粘贴 apiToken（在 data/config.json 里，pf_ 开头）', 'error');
+        input.focus();
+        return;
+      }
       errEl.textContent = '';
+      errEl.dataset.kind = '';
+      input.value = '';
       bootstrapApiToken = tok;
       try { sessionStorage.setItem('pf_admin_bootstrap_token', tok); } catch { /* ignore */ }
+      btn.disabled = true;
+      btn.textContent = '正在验证…';
+      input.disabled = true;
       setConn('connecting', '正在验证管理令牌…');
       connect();
     };
     btn.addEventListener('click', submit);
     input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
-    card.appendChild(h); card.appendChild(p1); card.appendChild(p2); card.appendChild(p3);
-    card.appendChild(input); card.appendChild(errEl); card.appendChild(btn);
+    input.addEventListener('input', () => {
+      const raw = String(input.value || '').trim();
+      if (raw && !raw.startsWith('pf_')) {
+        setAdminGateError('格式提醒：apiToken 以 pf_ 开头，请检查是否复制完整。', 'warn');
+      } else if (errEl.dataset.kind !== 'error') {
+        setAdminGateError('', '');
+      }
+    });
+
+    const tip = document.createElement('details');
+    tip.className = 'pf-gate-tip';
+    const sum = document.createElement('summary');
+    sum.textContent = '同 Wi-Fi 手机配对更推荐的做法';
+    const tipP = document.createElement('p');
+    tipP.textContent = '保持默认 HOST=127.0.0.1 不变，另设 DEVICE_HOST=<电脑局域网IP>（可加固定 DEVICE_PORT）后重启服务。管理页仍只限本机访问，手机走独立设备面端口配对，局域网里其他人打不开控制台。';
+    tip.append(sum, tipP);
+
+    const foot = document.createElement('p');
+    foot.className = 'pf-gate-foot';
+    foot.textContent = '令牌只保存在当前标签页，关闭即清除；不会写入浏览器本地存储或上传。';
+
+    card.append(badge, h, lead, ol, field, errEl, btn, tip, foot);
     gate.appendChild(card);
     document.body.appendChild(gate);
+    setTimeout(() => { try { input.focus(); } catch { /* ignore */ } }, 60);
   }
 
   function scheduleReconnect(delayMs = 2500) {
@@ -404,6 +530,7 @@
           showAdminAuthGate(hadToken ? '刚才的令牌无效或已轮换，请重新粘贴正确的 apiToken。' : '');
           return;
         }
+        resetAdminAuthGate();
         setConn('offline', '后端未连接 · 本地演示中');
         clearTimeout(wsRetry);
         scheduleReconnect();

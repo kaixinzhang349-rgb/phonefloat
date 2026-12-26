@@ -668,6 +668,7 @@ export function createSharedController(options = {}) {
       pairCode: pairing.code,
       pairExpiresAt: pairing.expiresAt,
       securityDegraded: Boolean(securityDegraded),
+      brokerHttpEnabled: Boolean(brokerHttpEnabled),
       publicUrl: cfg.settings.publicUrl || '',
       lanIps: listLocalIpv4Candidates(),
       bindHost: mgmtBindHost,

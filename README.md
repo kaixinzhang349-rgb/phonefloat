@@ -4,7 +4,7 @@
 
 > 文档：[方案与需求梳理](docs/方案梳理.md)（为什么这么选、隔离/热点/蓝牙对比、风险） · [功能矩阵与人群场景](docs/功能矩阵.md)（2.0 新功能、部署、协议） · **[给电脑 AI 一键部署：复制话术/丢链接（豆包工作、WorkBuddy）](docs/AI-SETUP-PROMPT.md)**
 
-**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**14 Node test scripts, 527 assertions, 0 FAIL**, including real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
+**English overview** — PhoneFloat is a low-bandwidth way to drive an Android phone from a browser tab or an always-on-top Picture-in-Picture window over the internet (via your own HTTPS ingress) or a trusted LAN. It sends **tiny whitelisted commands only** (swipe, tap, back, home, volume): no screen/audio streaming, no root, no ADB required for the network mode, and no open port on the phone. A single zero-dependency Node server holds the state; a minimal Android client uses `AccessibilityService.dispatchGesture`. Status (2026-12-25 maintenance round): isolated server/protocol/Web suites pass via `npm run test:all` (**15 Node test scripts, 565 assertions, 0 FAIL**, including onboarding/pairing UX browser tests, real non-loopback RFC1918 socket and headless-Chrome topology tests), and the Android client compiles with JDK 17 / Gradle 8.9 / AGP 8.5.2 / SDK 34 (`assembleDebug`) and passes **all 85 pure-JVM unit tests** locally and in GitHub Actions (`.github/workflows/ci.yml` runs both Node and Android jobs; `release-apk.yml` pins a public CI debug keystore so Release APKs from `v0.2.6` onward share one certificate (`44f93481…`) and can overwrite-install each other). It has **not** been installed on or device-tested against a real phone in this workspace. Read [SECURITY.md](SECURITY.md) before exposing anything publicly. License: MIT.
 
 ## 新手一键链接配置与 AI 助手分享（v0.2.4）
 
@@ -219,7 +219,7 @@ docker compose logs -f phonefloat
 - `deploy/frps.toml`、`deploy/frpc.toml`、`deploy/nginx-phonefloat.conf` 是跨网入口模板：frps 必须 `proxyBindAddr="127.0.0.1"` + `auth.token`，Nginx 只放行 `POST /api/pair` 与 `/device`（其余 403），TLS 证书用 Let's Encrypt 等自备。
 - 免服务器替代：Tailscale / ZeroTier 组网（手机与电脑加入同一虚拟网，App 地址填电脑虚拟 IP 的 `http://…:5173`，需要电脑可装客户端）。
 - CI 在 `.github/workflows/ci.yml`（每次 push / PR 触发），含两个独立并行门禁 job：
-  - `node-tests`（Ubuntu + Node 22）：显式跑完全部 **14 个 Node 测试脚本**（`device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`、scene 三件套、`pairing-broker-test`、`relay-test`、`broker-http-test`、`broker-qr-ui-test`、`android-wiring-static-test`、`media-integration-test`、`ap5-integration-test`；checkout `fetch-depth: 0` 供基线 `git show` 断言使用；无头 Chrome 在 Linux 带 `--no-sandbox`/`--disable-dev-shm-usage`）。
+  - `node-tests`（Ubuntu + Node 22）：显式跑完全部 **15 个 Node 测试脚本**（`device-test`、`ui-v2-test`、`b-guard-test`、自隔离 `smoke`、scene 三件套、`onboarding-ui-test`、`pairing-broker-test`、`relay-test`、`broker-http-test`、`broker-qr-ui-test`、`android-wiring-static-test`、`media-integration-test`、`ap5-integration-test`；checkout `fetch-depth: 0` 供基线 `git show` 断言使用；无头 Chrome 在 Linux 带 `--no-sandbox`/`--disable-dev-shm-usage`）。
   - `android-tests`（Ubuntu + JDK 17 Temurin + Gradle 8.9 + SDK 34）：执行 `gradle --no-daemon --console=plain assembleDebug testDebugUnitTest`，**Android 编译与 JVM 单测已正式纳入 CI 门禁**。
 
 ## 自动化规则与协议
@@ -251,16 +251,17 @@ curl -s -X POST http://127.0.0.1:5173/api/command \
 | `node tools/scene-unit-test.mjs` | U2 纯模块单测：必备字段、快捷键禁裸键/冲突、CRUD、损坏隔离与 `.bak`、未实现动作 0 触达底层 | **61/61 PASS** |
 | `node tools/scene-integration-test.mjs` | U2 真实隔离 server + 模拟手机集成：真实下发 ACK、切场景不断 `/device`、锁定离线 OFFLINE、设备口 403 | **18/18 PASS** |
 | `node tools/scene-ui-test.mjs` | U2 无头 Chrome 端到端：默认场景首页、96 个旧 DOM ID 零丢失、同一 WebSocket 引用、真实回执、快捷键拦截 | **19/19 PASS** |
-| `node tools/smoke.mjs` | **自起隔离服务**：无头 Chrome CDP v1 交互 + 老板键 + Document PiP | **18/18 PASS**（本环境 PiP 实测打开通过） |
+| `node tools/onboarding-ui-test.mjs` | 新手配对体验：场景首页 3 步引导/回环地址诊断与启动命令、复制配对信息全局提示、收起展开、V2 未开启自动回退传统 6 位码、iPhone 390px 无溢出与 ≥44px 触控、手机上线后引导自动收起 | **14/14 PASS** |
+| `node tools/smoke.mjs` | **自起隔离服务**：无头 Chrome CDP v1 交互 + 老板键 + Document PiP | **40/40 PASS**（本环境 PiP 实测打开通过） |
 | `node tools/pairing-broker-test.mjs` | 配对 Broker 状态机、nonce 绑定、防冒领/防重放、Relay 票据单次性、Relay 断线重连与在途指令不补投 | **55/55 PASS** |
 | `node tools/relay-test.mjs` | Relay 服务绑定 fail-closed、鉴权与角色隔离、跨网络中继会话与 `relay-client` 白名单/非回环 `ws://` 硬拦截 | **62/62 PASS** |
 | `node tools/broker-http-test.mjs` | P1/P2/R1/B1/B2 HTTP 契约与精确键集、限速、WAL 撤销 R-REV-1..7 真实子进程重启、`configStore.save` 失败回滚、跨进程 RPC、内部密钥零泄露；**含 2026-12-25 新增的本机 RFC1918 真实非回环 socket 拓扑与防伪转发头测试** | **85/85 PASS** |
-| `node tools/broker-qr-ui-test.mjs` | 无头 Chrome F08/F09 二维码模式切换、V2 扫码闭环、降级提示；新手分享卡片与 `connect.html` 引导页；**含 2026-12-25 新增的分离平面分享、非回环 `apiToken` 登录卡片、非安全上下文复制降级与 V1/V2 链接真加载测试** | **28/28 PASS** |
+| `node tools/broker-qr-ui-test.mjs` | 无头 Chrome F08/F09 二维码模式切换、V2 扫码闭环、降级提示；新手分享卡片与 `connect.html` 引导页；**含 2026-12-25 新增的分离平面分享、非回环 `apiToken` 登录卡片、非安全上下文复制降级与 V1/V2 链接真加载测试** | **30/30 PASS** |
 | `node tools/android-wiring-static-test.mjs` | Android F10–F14 接线静态契约、纯 Kotlin 零 `android.*` 检查、`AndroidManifest.xml`/`ScanActivity.kt`/`build.gradle.kts` 与基线 `0bd01cf` 逐字节零差异、根 0 依赖、GitHub 更新隔离、私网二次门禁、CI 固定测试签名工作流 | **33/33 PASS** |
 | `node tools/media-integration-test.mjs` | MediaSession 媒体控制权限与动作回执集成测试、D-07 设备面媒体 API 拒绝 | **12/12 PASS** |
 | `node tools/ap5-integration-test.mjs` | AP-5 跨模块端到端集成：Broker + Relay + 场景媒体动作 + 会话恢复与 ACK 去重 | **20/20 PASS** |
 
-`npm run test:all` 顺序运行以上 **14 个 Node 测试脚本**，合计 **527 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
+`npm run test:all` 顺序运行以上 **15 个 Node 测试脚本**，合计 **565 项断言**（2026-12-25 维护轮全隔离实测通过；此外 Android 侧 `testDebugUnitTest` 另有 **85/85 项 JVM 单测**通过，`assembleDebug` 编译成功）。
 
 - **已验证（代码已实现 / 本地测试通过 / 本地真实进程与浏览器验证通过 / GitHub CI 云端真实 runner 验证通过）**：Node 服务三后端切换、设备通道协议、多设备、自动浏览、宏、HTTP API、Web 界面 + 浮窗 + 老板键、V1/V2 配对与信封、WAL 撤销闭环、GitHub 自动发版与更新选版逻辑、局域网私网 HTTP 传输门禁与分离平面/非回环管理页登录流程（本机非回环 socket + 无头 Chrome 实测）。
 - **未验证（真机验证未通过/未执行）**：真实 Android 手机安装 APK 与无障碍手势（红线禁止本轮装机/连 adb）；ws-scrcpy 投屏嵌入；公网 VPS/frp/Nginx 实际链路（AP-6c 冻结）。
@@ -274,7 +275,7 @@ phonefloat/
 ├─ package.json            # 服务端 Node >=18（测试与 sim-phone 需 Node 22+）；0 dependencies / 0 devDependencies
 ├─ README.md · LICENSE (MIT) · CHANGELOG.md · SECURITY.md · CONTRIBUTING.md · THIRD_PARTY_NOTICES.md
 ├─ Dockerfile · docker-compose.yml · .dockerignore · .gitignore
-├─ .github/workflows/ci.yml  # Ubuntu + Node 22 跑全部 14 个 Node 测试脚本 + android-tests（JDK17/Gradle8.9/SDK34 编译与 JVM 单测）
+├─ .github/workflows/ci.yml  # Ubuntu + Node 22 跑全部 15 个 Node 测试脚本 + android-tests（JDK17/Gradle8.9/SDK34 编译与 JVM 单测）
 ├─ .github/workflows/release-apk.yml # v* 标签触发自动发版（固定公开 CI debug keystore + JVM 单测 + 上传 APK 到 Release）
 ├─ deploy/
 │  ├─ frps.toml / frpc.toml          # 反向隧道（VPS + 办公电脑）

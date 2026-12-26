@@ -83,6 +83,7 @@
             <img id="simpleQr" alt="配对二维码">
             <span>手机 App 点「扫码配对」扫这个码，不用手输地址和配对码</span>
           </div>
+          <div class="addr-hint" id="simpleAddrHint" hidden></div>
         </div>
       </section>
 
@@ -233,6 +234,11 @@
                 <span class="pair-label">新设备配对码</span>
                 <span class="pair-expire" id="pairExpire"></span>
               </div>
+              <ol class="pair-steps">
+                <li><b>装 App</b>：在安卓手机上安装并打开 PhoneFloat App（用 iPhone 遥控直接用 Safari 打开本控制台，无需安装）</li>
+                <li><b>扫码或输码</b>：点 App 里的「扫码配对」扫下方二维码，或手动输入 6 位配对码</li>
+                <li><b>确认并开无障碍</b>：在手机弹窗点「确认配对并连接」，再到 App 里开启无障碍服务</li>
+              </ol>
               <div class="pair-code" id="pairCode">------</div>
               <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
                 <label for="pairQrModeSelect" class="pair-label">二维码模式</label>
@@ -243,6 +249,7 @@
                 <button class="btn-ghost" id="btnBrokerPairRefresh" type="button" hidden>刷新安全配对码</button>
               </div>
               <div class="pair-qr"><img id="pairQr" alt="配对二维码"><span>手机 App「扫码配对」扫这里</span></div>
+              <div class="addr-hint" id="pairAddrHint" hidden></div>
               <p class="fine" id="pairQrModeHint">默认传统 6 位码配对，兼容所有版本 App；V2 安全配对需 App 支持加密信封，配对密钥只保留在页面内存。</p>
               <p class="fine" id="pairBrokerStatus" role="status" hidden></p>
               <p class="fine" id="pairSecurityDegraded" role="alert" hidden style="color:#c0392b"></p>

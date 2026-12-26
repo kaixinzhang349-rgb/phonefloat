@@ -19,6 +19,7 @@
     bindPort: 0,
     deviceBindHost: '',
     devicePort: null,
+    brokerHttpEnabled: null,
     apiToken: '',
     macros: [],
     routine: { auto: { running: false, count: 0, intervalMs: 8000, jitterPct: 20 }, macro: { running: false } },
@@ -433,6 +434,7 @@
 
     if (qrMode === 'broker') {
       if (btnBrokerRefresh) btnBrokerRefresh.hidden = false;
+      renderAddrHints(origin);
       if (qrModeHint) qrModeHint.textContent = QR_MODE_HINT_BROKER;
       const bpActive = brokerPair.status === 'waiting' && brokerPair.pairingId && brokerPair.uri
         && Date.now() < brokerPair.expiresAt && brokerPair.origin === origin;
@@ -477,22 +479,28 @@
 
     // legacy（默认）：与原 6 位码二维码负载与缓存行为完全兼容（缓存键显式带 mode）
     if (btnBrokerRefresh) btnBrokerRefresh.hidden = true;
-    if (qrModeHint) qrModeHint.textContent = QR_MODE_HINT_LEGACY;
+    if (qrModeHint) {
+      qrModeHint.textContent = QR_MODE_HINT_LEGACY + (S.brokerHttpEnabled === false
+        ? '（当前服务未开启 V2 安全配对：启动时未设置 PAIR_BROKER_HTTP=1，用 6 位码即可。）'
+        : '');
+    }
     setBrokerStatusText('', false);
+    const legacyOrigin = pairingOrigin();
+    renderAddrHints(legacyOrigin);
     if (expired || !S.pairCode || S.pairCode === '------') {
       imgs.forEach((im) => { im.style.visibility = 'hidden'; });
       qrLastCode = '';
       return;
     }
-    const qrCacheKey = 'legacy|' + S.pairCode + '|' + (S.publicUrl || '');
+    const qrCacheKey = 'legacy|' + S.pairCode + '|' + legacyOrigin;
     if (qrCacheKey === qrLastCode) { imgs.forEach((im) => { im.style.visibility = 'visible'; }); return; }
     try {
-      const payload = 'phonefloat://pair?server=' + encodeURIComponent(origin) + '&code=' + encodeURIComponent(S.pairCode);
+      const payload = 'phonefloat://pair?server=' + encodeURIComponent(legacyOrigin) + '&code=' + encodeURIComponent(S.pairCode);
       const qr = window.qrcode(0, 'M');
       qr.addData(payload);
       qr.make();
       const url = qr.createDataURL(4, 2);
-      const local = /^https?:\/\/(127\.0\.0\.1|localhost)\b/i.test(origin);
+      const local = isLoopbackOrigin(legacyOrigin);
       imgs.forEach((im) => {
         im.src = url;
         im.style.visibility = 'visible';
@@ -507,6 +515,14 @@
     qrModeSelect.addEventListener('change', () => {
       const v = qrModeSelect.value === 'broker' ? 'broker' : 'legacy';
       if (v === qrMode) return;
+      if (v === 'broker' && S.brokerHttpEnabled === false) {
+        // 服务端未开启 PAIR_BROKER_HTTP：直接保持可用的 6 位码，避免新手看到一串接口报错
+        qrModeSelect.value = 'legacy';
+        qrLastCode = '';
+        renderPairQr(false);
+        PF.toast('当前服务未开启 V2 安全配对（需 PAIR_BROKER_HTTP=1），已保持传统 6 位码');
+        return;
+      }
       qrMode = v;
       qrLastCode = '';
       renderShareCard();
@@ -561,6 +577,36 @@
   function hostForUrl(h) {
     const s = String(h || '');
     return s.includes(':') && !s.startsWith('[') ? '[' + s + ']' : s;
+  }
+
+  // 6 位码配对二维码使用的「手机可达地址」：公网地址 > 设备面独立端口 > 当前页面地址。
+  // 默认（无 publicUrl / DEVICE_HOST）时与原公式逐字节一致：location.origin。
+  function pairingOrigin() {
+    const pub = String(S.publicUrl || '').trim().replace(/\/+$/, '');
+    if (pub) return pub;
+    if (S.deviceBindHost && S.devicePort && !isLoopbackHostName(S.deviceBindHost)) {
+      return 'http://' + hostForUrl(S.deviceBindHost) + ':' + S.devicePort;
+    }
+    return location.origin.replace(/\/+$/, '');
+  }
+
+  function isLoopbackOrigin(u) {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(u || '').replace(/\/+$/, ''));
+  }
+
+  function renderAddrHints(targetUrl) {
+    const target = String(targetUrl || pairingOrigin());
+    const loopback = isLoopbackOrigin(target);
+    const text = loopback
+      ? '当前地址是 ' + target.replace(/^https?:\/\//i, '') + '（本机回环），手机扫了连不上；按下方「一键分享」选设备面/局域网地址，或按接入说明用 DEVICE_HOST 重启后会自动换成手机可达地址。'
+      : '手机访问地址：' + target;
+    [$('#simpleAddrHint'), $('#pairAddrHint')].forEach((el) => {
+      if (!el) return;
+      el.hidden = false;
+      el.textContent = text;
+      el.classList.toggle('warn', loopback);
+      el.classList.toggle('ok', !loopback);
+    });
   }
 
   function safeApkUrlForHash(raw) {
@@ -837,9 +883,19 @@
   btnNewPair.addEventListener('click', () => { btnNewPair.blur(); PF.send({ type: 'newPairCode' }); });
   btnCopyPair.addEventListener('click', () => {
     btnCopyPair.blur();
-    const url = S.publicUrl || ('http://' + (location.host || '127.0.0.1:5173'));
-    const text = `PhoneFloat 接入信息\n服务器地址：${url}\n配对码：${S.pairCode}${S.pairExpiresAt ? '（10 分钟内有效）' : ''}\n使用：手机端 App 填地址与配对码；或 node tools/sim-phone.mjs --server ${url} --code ${S.pairCode}`;
-    copyText(text, '配对信息已复制');
+    const url = pairingOrigin();
+    const expireNote = S.pairExpiresAt ? '（10 分钟内有效，过期点「换一个」刷新）' : '（固定配对码）';
+    const text = [
+      'PhoneFloat 手机连接信息',
+      '1) 在安卓手机上安装并打开 PhoneFloat App',
+      '2) 点「扫码配对」扫二维码；或手动填写：',
+      '   服务器地址：' + url,
+      '   配对码：' + S.pairCode + expireNote,
+      '3) 在手机弹窗点「确认配对并连接」，再在 App 里开启无障碍服务',
+      '（用 iPhone 遥控：直接用 Safari 打开本控制台即可，无需安装 App）',
+      '开发者模拟：node tools/sim-phone.mjs --server ' + url + ' --code ' + S.pairCode,
+    ].join('\n');
+    copyText(text, '配对信息已复制，发给手机后按 3 步操作');
   });
 
   /* ---------------- 自动浏览 ---------------- */
@@ -1214,6 +1270,7 @@
     if (typeof msg.pairCode === 'string') S.pairCode = msg.pairCode;
     if ('pairExpiresAt' in msg) S.pairExpiresAt = Number(msg.pairExpiresAt) || 0;
     if (typeof msg.publicUrl === 'string') S.publicUrl = msg.publicUrl;
+    if (typeof msg.brokerHttpEnabled === 'boolean') S.brokerHttpEnabled = msg.brokerHttpEnabled;
     if (Array.isArray(msg.lanIps)) S.lanIps = msg.lanIps;
     if (typeof msg.bindHost === 'string') S.bindHost = msg.bindHost;
     if (Number.isFinite(Number(msg.bindPort)) && Number(msg.bindPort) > 0) S.bindPort = Number(msg.bindPort);
@@ -1331,7 +1388,7 @@
     }
     if (hint) hint.textContent = on
       ? '手机已连上：直接按下面的大按钮；点「浮窗」把它放到屏幕角落（鼠标移上去才显现）。'
-      : '还没连上手机：在手机 App 里填入服务器地址和下方配对码；未连接时按钮只做演示。';
+      : '还没连上手机：用手机 App 扫右侧二维码（或输入 6 位配对码），在手机弹窗点「确认配对并连接」；未连接时按钮只做演示。';
   }
 
   (function initSimpleControls() {
